@@ -5,7 +5,7 @@ Telegram Emotional Story Video Bot - GitHub Actions edition
 One run = one video: generate story -> images -> narration -> music -> MP4 -> Telegram -> exit.
 Scheduling is done by .github/workflows/bot.yml (no loops, no web server).
 
-- Gemini (gemini-2.5-flash)  -> emotional 5-scene story (JSON)
+- Gemini (gemini-3.8-flash)  -> emotional 5-scene story (JSON)
 - Pollinations.ai (flux)     -> 9:16 images with no humans (validated with Pillow)
 - edge-tts                   -> deep cinematic English narration
 - FFmpeg                     -> Ken-Burns zoom, ambient music mix, Telegram-safe MP4
@@ -50,7 +50,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
 
 VIDEO_W = int(os.environ.get("VIDEO_W", "1080"))
 VIDEO_H = int(os.environ.get("VIDEO_H", "1920"))
