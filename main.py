@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Telegram Emotional Story Video Bot - GitHub Actions edition (Mr. Shelby Voice - 100% Free TTS)
-----------------------------------------------------------------------------------------------
+Telegram Emotional Story Video Bot - GitHub Actions edition
+-----------------------------------------------------------
 One run = one video: generate story -> images -> narration -> music -> MP4 -> Telegram -> exit.
 Scheduling is done by .github/workflows/bot.yml (no loops, no web server).
 
 - Gemini (3.x Flash + automatic fallback) -> emotional 5-scene story (JSON)
 - Pollinations.ai (flux)     -> 9:16 images with no humans (validated with Pillow)
-- edge-tts (No API Key)      -> deep British Shelby-style narration (Ryan / Thomas)
-- FFmpeg                     -> Ken-Burns zoom, deep cinema voice EQ, ambient music mix, MP4
+- edge-tts                   -> deep cinematic English narration (Shelby style)
+- FFmpeg                     -> Ken-Burns zoom, ambient music mix, Telegram-safe MP4
 - Arabic subtitles           -> arabic_reshaper + python-bidi + Pillow
 
 Required environment variables (GitHub Secrets):
@@ -56,15 +56,10 @@ VIDEO_W = int(os.environ.get("VIDEO_W", "1080"))
 VIDEO_H = int(os.environ.get("VIDEO_H", "1920"))
 FPS = int(os.environ.get("VIDEO_FPS", "24"))
 
-# Deep British Shelby-style voices (100% free via edge-tts, no API key needed)
-VOICE = "en-GB-RyanNeural"
+# --- Mr. Shelby Voice Style (Deep, Raspy, Slow & Dramatic via free edge-tts) ---
+VOICE = "en-US-ChristopherNeural"
 VOICE_RATE = "-15%"
-VOICE_PITCH = "-16Hz"
-FALLBACK_VOICES = [
-    ("en-GB-RyanNeural", "-15%", "-16Hz"),
-    ("en-GB-ThomasNeural", "-13%", "-15Hz"),
-    ("en-AU-WilliamNeural", "-14%", "-15Hz"),
-]
+VOICE_PITCH = "-15Hz"
 
 MUSIC_VOLUME = 0.12
 MUSIC_FADE_SECONDS = 2
@@ -84,12 +79,15 @@ DEFAULT_GEMINI_MODELS = [
 _env_fallbacks = [m.strip() for m in os.environ.get("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()]
 GEMINI_MODELS = list(dict.fromkeys([GEMINI_MODEL] + (_env_fallbacks or DEFAULT_GEMINI_MODELS)))
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
-GEMINI_ATTEMPTS_PER_MODEL = 3
-GEMINI_TOTAL_BUDGET = 420
-GEMINI_MAX_WAIT = 45
-GEMINI_MIN_INTERVAL = 3.0
-IMAGE_MIN_INTERVAL = 4.0
+GEMINI_ATTEMPTS_PER_MODEL = 3     # tries on one model before moving to the next
+GEMINI_TOTAL_BUDGET = 420         # max seconds spent talking to Gemini in one run
+GEMINI_MAX_WAIT = 45              # longest single wait between retries (seconds)
+GEMINI_MIN_INTERVAL = 3.0         # minimum gap between two Gemini calls (seconds)
+IMAGE_MIN_INTERVAL = 4.0          # minimum gap between two image requests (seconds)
+# If Gemini is completely unavailable, use a built-in story instead of failing.
+# Set ALLOW_FALLBACK_STORY=0 to fail instead.
 ALLOW_FALLBACK_STORY = os.environ.get("ALLOW_FALLBACK_STORY", "1").strip() != "0"
+FALLBACK_VOICES = [VOICE, "en-US-EricNeural", "en-GB-RyanNeural"]
 
 _last_call = {}
 
@@ -100,7 +98,6 @@ def throttle(name, min_interval):
     if wait > 0:
         time.sleep(wait)
     _last_call[name] = time.monotonic()
-
 
 ASSET_DIR = os.path.join(tempfile.gettempdir(), "story_bot_assets")
 os.makedirs(ASSET_DIR, exist_ok=True)
@@ -217,7 +214,7 @@ Write ONE short emotional story for a vertical video of 35-45 seconds, split int
 Theme: {theme}
 
 Rules:
-- Tone: human, warm, sincere, poetic, calm and stoic. No clichأ©s, no preaching, no religion-specific content.
+- Tone: human, warm, sincere, poetic. No clichأ©s, no preaching, no religion-specific content.
 - The story is told ONLY through symbols, nature and objects (an empty bench, a candle, rain on a window, a lone tree, an old clock...). Never describe a person on screen.
 - Total English narration length: 92-105 words (about 17-21 words per scene).
 - The 5th scene must end with a gentle line that encourages the viewer to share this video with someone they love.
@@ -228,7 +225,7 @@ Return a JSON object with exactly these keys:
   "caption_ar": "Arabic Facebook-ready post text: 2-4 touching lines, then 3-4 Arabic hashtags (max 500 characters)",
   "scenes": [
     {{
-      "english_narration": "poetic English narration for this scene, spoken by a deep calm stoic British narrator",
+      "english_narration": "poetic English narration for this scene, spoken by a deep calm narrator",
       "arabic_subtitle": "moving Arabic text shown on screen for this scene (simple Modern Standard Arabic, max 110 characters, no English)",
       "image_prompt": "cinematic English description of the image: nature, light, weather, symbolic objects. 25-45 words. ABSOLUTELY NO humans, people, faces, hands, bodies or silhouettes."
     }}
@@ -249,7 +246,8 @@ def _extract_json(text):
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
-        cleaned = re.sub(r",\s*([}\]])", r"", raw)
+        # tolerate trailing commas and raw control characters
+        cleaned = re.sub(r",\s*([}\]])", r"\1", raw)
         return json.loads(cleaned, strict=False)
 
 
@@ -292,6 +290,10 @@ def pick_theme():
     return theme
 
 
+# ----------------------------------------------------------------------------
+# Built-in stories: used ONLY if Gemini is completely unavailable, so a run
+# never ends without a video.
+# ----------------------------------------------------------------------------
 FALLBACK_STORIES = [
     {
         "title_ar": "ط¶ظˆط، طµط؛ظٹط± ظٹظƒظپظٹ",
@@ -396,9 +398,11 @@ def fallback_story():
 
 
 # ----------------------------------------------------------------------------
-# Gemini client
+# Gemini client: rate-limit aware, model fallback, parameter degradation
 # ----------------------------------------------------------------------------
 class GeminiError(Exception):
+    """kind: retry (same model, wait) | next_model | degrade (simplify request) | fatal"""
+
     def __init__(self, message, kind="retry", wait=None):
         super().__init__(message)
         self.kind = kind
@@ -406,6 +410,7 @@ class GeminiError(Exception):
 
 
 def _retry_delay(resp):
+    """Seconds the server asks us to wait (Retry-After header or Gemini error details)."""
     header = resp.headers.get("Retry-After")
     if header:
         try:
@@ -440,6 +445,7 @@ def _build_body(model, prompt, opts):
         if opts["think"]:
             gen["thinkingConfig"] = {"thinkingBudget": 0}
     elif opts["think"]:
+        # Gemini 3.x: sampling params are deprecated; keep reasoning short.
         gen["thinkingConfig"] = {"thinkingLevel": "low"}
     return {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -449,6 +455,7 @@ def _build_body(model, prompt, opts):
 
 
 def _degrade(opts):
+    """Drop one optional request field after an HTTP 400. Returns False if nothing is left."""
     for key in ("think", "temp", "mime"):
         if opts[key]:
             opts[key] = False
@@ -457,6 +464,7 @@ def _degrade(opts):
 
 
 def _call_gemini(model, body):
+    """One HTTP call. Returns the response text or raises GeminiError."""
     throttle("gemini", GEMINI_MIN_INTERVAL)
     url = "%s/models/%s:generateContent" % (GEMINI_BASE, model)
     headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
@@ -468,8 +476,7 @@ def _call_gemini(model, body):
     code = resp.status_code
     if code != 200:
         low = resp.text.lower()
-        short = resp.text[:200].replace("
-", " ")
+        short = resp.text[:200].replace("\n", " ")
         if code == 429:
             delay = _retry_delay(resp)
             if "perday" in low or "per day" in low or "limit: 0" in low:
@@ -510,10 +517,11 @@ def _call_gemini(model, body):
 
 
 def _sleep_backoff(attempt, server_wait, deadline):
+    """Exponential backoff with jitter; honours the server's retry hint."""
     if server_wait is not None:
         wait = server_wait + 1.0
     else:
-        wait = min(2 ** attempt * 2, GEMINI_MAX_WAIT)
+        wait = min(2 ** attempt * 2, GEMINI_MAX_WAIT)  # 4s, 8s, 16s ...
     wait = min(max(wait, 2.0), GEMINI_MAX_WAIT) + random.uniform(0, 2)
     wait = min(wait, max(deadline - time.monotonic(), 0))
     if wait > 0:
@@ -522,6 +530,7 @@ def _sleep_backoff(attempt, server_wait, deadline):
 
 
 def _try_models(models, prompt, deadline, errors):
+    """Try each model in order. Returns a validated story or None."""
     for model in models:
         opts = {"think": True, "temp": True, "mime": True}
         attempt = 0
@@ -547,7 +556,7 @@ def _try_models(models, prompt, deadline, errors):
                     break
                 if exc.kind == "degrade":
                     if _degrade(opts):
-                        attempt -= 1
+                        attempt -= 1  # free retry with a simpler request
                         continue
                     break
                 if attempt < GEMINI_ATTEMPTS_PER_MODEL:
@@ -560,6 +569,7 @@ def _try_models(models, prompt, deadline, errors):
 
 
 def _discover_models(exclude):
+    """Ask the API which Flash models exist right now (used if every known name failed)."""
     try:
         resp = requests.get(
             GEMINI_BASE + "/models",
@@ -579,7 +589,7 @@ def _discover_models(exclude):
             if "flash" not in low or any(bad in low for bad in skip) or name in exclude:
                 continue
             found.append(name)
-        found.sort(reverse=True)
+        found.sort(reverse=True)  # newest version string first
         return found[:4]
     except Exception as exc:  # noqa: BLE001
         LOG.warning("Model discovery failed: %s", mask(exc))
@@ -644,6 +654,7 @@ def sanitize_image_prompt(prompt):
 
 
 def validate_image(img):
+    """Raise ValueError if the image is tiny, black, blank or washed out."""
     img = img.convert("RGB")
     if min(img.size) < 400:
         raise ValueError("image too small %sx%s" % img.size)
@@ -670,6 +681,7 @@ def validate_image_file(path):
 
 
 def fallback_image(dest):
+    """Dark cinematic gradient used only if Pollinations fails completely."""
     grad = Image.linear_gradient("L").resize((VIDEO_W, VIDEO_H))
     color = ImageOps.colorize(grad, black="#0b1026", mid="#2b3a67", white="#d9904a")
     color.save(dest, "JPEG", quality=92)
@@ -682,7 +694,7 @@ def fetch_image(prompt, dest):
     token = os.environ.get("POLLINATIONS_TOKEN", "").strip()
     if token:
         headers["Authorization"] = "Bearer " + token
-    models = ["flux", "flux", "turbo", "flux", "turbo"]
+    models = ["flux", "flux", "turbo", "flux", "turbo"]  # switch engine if flux is overloaded
     for attempt in range(1, IMAGE_RETRIES + 1):
         throttle("image", IMAGE_MIN_INTERVAL)
         retry_after = None
@@ -834,7 +846,7 @@ def render_subtitle(src_path, text, dest_path):
 
 
 # ----------------------------------------------------------------------------
-# 4) Narration (100% Free Deep British edge-tts - No API Key)
+# 4) Narration (edge-tts - Mr. Shelby style)
 # ----------------------------------------------------------------------------
 async def _tts(text, path, voice, rate, pitch):
     communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
@@ -854,22 +866,21 @@ def _silent_audio(path, seconds):
 
 def synthesize(text, path):
     last_error = None
-    total_attempts = len(FALLBACK_VOICES) * 2
-    for attempt in range(1, total_attempts + 1):
-        voice, rate, pitch = FALLBACK_VOICES[min((attempt - 1) // 2, len(FALLBACK_VOICES) - 1)]
+    for attempt in range(1, 7):
+        # attempts 1-2: configured voice, 3-4: second voice, 5-6: third voice
+        voice = FALLBACK_VOICES[min((attempt - 1) // 2, len(FALLBACK_VOICES) - 1)]
+        rate, pitch = VOICE_RATE, VOICE_PITCH
         try:
             if os.path.exists(path):
                 os.remove(path)
             asyncio.run(_tts(text, path, voice, rate, pitch))
             if os.path.exists(path) and os.path.getsize(path) > 2000 and media_duration(path) > 0.5:
-                LOG.info("Narration generated via %s (rate=%s, pitch=%s)", voice, rate, pitch)
                 return
             raise RuntimeError("TTS produced an empty file")
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             LOG.warning("TTS attempt %s (%s) failed: %s", attempt, voice, mask(exc))
             time.sleep(min(3 * attempt, 15))
-
     LOG.error("TTS failed (%s); using silent narration for this scene", mask(last_error))
     _silent_audio(path, max(len(text.split()) / 2.3, 4.0))
 
@@ -878,6 +889,7 @@ def synthesize(text, path):
 # 5) Background music (download + FFmpeg fallback)
 # ----------------------------------------------------------------------------
 def _generate_fallback_music(dest):
+    """Warm ambient pad (A minor chord) built with FFmpeg only."""
     duration = 60
     args = []
     for freq in (110.0, 164.81, 220.0, 261.63, 329.63):
@@ -930,7 +942,7 @@ def get_music():
 
 
 # ----------------------------------------------------------------------------
-# 6) Video assembly (FFmpeg with Mr. Shelby Deep Cinema Voice EQ)
+# 6) Video assembly (FFmpeg)
 # ----------------------------------------------------------------------------
 def build_scene_clip(image_path, audio_path, out_path, clip_duration, zoom_in):
     frames = max(int(round(clip_duration * FPS)), 2)
@@ -945,14 +957,8 @@ def build_scene_clip(image_path, audio_path, out_path, clip_duration, zoom_in):
         "format=yuv420p" % (big_w, big_h, zoom_expr, frames, VIDEO_W, VIDEO_H, FPS)
     )
     delay_ms = int(LEAD_IN * 1000)
-    # Deep resonant chest-voice EQ + subtle cinema compression for Shelby-like presence
     audio_filter = (
-        "aresample=44100,aformat=channel_layouts=stereo,"
-        "equalizer=f=110:t=q:w=1.2:g=4.5,"
-        "equalizer=f=160:t=q:w=1.5:g=2.5,"
-        "equalizer=f=3200:t=q:w=2.0:g=-1.5,"
-        "acompressor=threshold=-18dB:ratio=2.8:attack=10:release=120,"
-        "adelay=%d|%d,apad" % (delay_ms, delay_ms)
+        "aresample=44100,aformat=channel_layouts=stereo,adelay=%d|%d,apad" % (delay_ms, delay_ms)
     )
     run_ffmpeg(
         [
@@ -1135,6 +1141,7 @@ def tg_send_video(path, caption, duration):
 # ----------------------------------------------------------------------------
 def run_job():
     story = generate_story()
+    # If building the video fails with this story, retry once with a built-in story.
     candidates = [story]
     if ALLOW_FALLBACK_STORY and not story.get("_fallback"):
         candidates.append(fallback_story())
@@ -1147,7 +1154,7 @@ def run_job():
             tg_send_video(video_path, caption, duration)
             return
         except UploadError:
-            raise
+            raise  # building again would not help
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             LOG.error("Video build attempt %d/%d failed: %s", number, len(candidates), mask(exc))
