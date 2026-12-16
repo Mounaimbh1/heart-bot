@@ -35,23 +35,16 @@ def has_cookies():
     return os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0
 
 
-def get_base_ydl_opts():
-    opts = {
+def get_new_short_ids(history, limit=1):
+    ydl_opts = {
         "quiet": True,
         "no_warnings": True,
-        "sleep_requests": 1,
-    }
-    if has_cookies():
-        opts["cookiefile"] = "cookies.txt"
-    return opts
-
-
-def get_new_short_ids(history, limit=1):
-    ydl_opts = get_base_ydl_opts()
-    ydl_opts.update({
         "extract_flat": True,
         "playlistend": 30,
-    })
+    }
+    if has_cookies():
+        ydl_opts["cookiefile"] = "cookies.txt"
+
     new_ids = []
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(CHANNEL_URL, download=False)
@@ -75,9 +68,9 @@ def download_video(vid_id):
 
     attempts = [
         {"use_cookies": True, "clients": ["web"]},
-        {"use_cookies": True, "clients": ["mweb", "web"]},
-        {"use_cookies": False, "clients": ["android_vr", "tv_embedded", "ios"]},
+        {"use_cookies": True, "clients": ["web_safari"]},
         {"use_cookies": True, "clients": None},
+        {"use_cookies": False, "clients": ["android_vr", "tv_embedded", "ios"]},
     ]
 
     last_err = None
@@ -89,9 +82,11 @@ def download_video(vid_id):
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
-            "format": "bv*+ba/b",
             "outtmpl": output_template,
             "merge_output_format": "mp4",
+            "final_ext": "mp4",
+            "format_sort": ["vcodec:h264", "res:1080", "acodec:aac"],
+            "remote_components": ["ejs:github"],
         }
         if cfg["use_cookies"] and has_cookies():
             ydl_opts["cookiefile"] = "cookies.txt"
