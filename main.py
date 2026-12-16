@@ -31,18 +31,17 @@ def save_history(history):
         json.dump(history, f, indent=2, ensure_ascii=False)
 
 
+def has_cookies():
+    return os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0
+
+
 def get_base_ydl_opts():
     opts = {
         "quiet": True,
         "no_warnings": True,
         "sleep_requests": 1,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "tv_embedded", "ios", "web"]
-            }
-        },
     }
-    if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
+    if has_cookies():
         opts["cookiefile"] = "cookies.txt"
     return opts
 
@@ -71,26 +70,48 @@ def get_new_short_ids(history, limit=1):
 
 def download_video(vid_id):
     url = f"https://www.youtube.com/shorts/{vid_id}"
-    output_path = f"raw_{vid_id}.mp4"
-    clients = [["android"], ["tv_embedded"], ["ios"], ["web"]]
+    output_template = f"raw_{vid_id}.%(ext)s"
+    final_raw = f"raw_{vid_id}.mp4"
+
+    attempts = [
+        {"use_cookies": True, "clients": ["web"]},
+        {"use_cookies": True, "clients": ["mweb", "web"]},
+        {"use_cookies": False, "clients": ["android_vr", "tv_embedded", "ios"]},
+        {"use_cookies": True, "clients": None},
+    ]
+
     last_err = None
-    for client in clients:
-        ydl_opts = get_base_ydl_opts()
-        ydl_opts["extractor_args"]["youtube"]["player_client"] = client
-        ydl_opts.update({
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-            "outtmpl": output_path,
+    for cfg in attempts:
+        for f in os.listdir("."):
+            if f.startswith(f"raw_{vid_id}."):
+                os.remove(f)
+
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "format": "bv*+ba/b",
+            "outtmpl": output_template,
             "merge_output_format": "mp4",
-        })
+        }
+        if cfg["use_cookies"] and has_cookies():
+            ydl_opts["cookiefile"] = "cookies.txt"
+        if cfg["clients"]:
+            ydl_opts["extractor_args"] = {"youtube": {"player_client": cfg["clients"]}}
+
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([url])
-            if os.path.exists(output_path):
-                return output_path
+            if os.path.exists(final_raw):
+                return final_raw
+            for f in os.listdir("."):
+                if f.startswith(f"raw_{vid_id}."):
+                    os.rename(f, final_raw)
+                    return final_raw
         except Exception as e:
             last_err = e
             continue
-    raise last_err or RuntimeError("Failed to download video from all clients")
+
+    raise last_err or RuntimeError("Failed to download video")
 
 
 def get_duration(file_path):
@@ -201,7 +222,7 @@ async def main():
             edit_and_merge_video(raw_video, arabic_audio, final_video)
 
             print("Sending to Telegram...")
-            caption = f"🎬 فيديو مدبلج جاهز للنشر\n\n📝 النص العربي:\n{arabic_text}"
+            caption = f"ًںژ¬ ظپظٹط¯ظٹظˆ ظ…ط¯ط¨ظ„ط¬ ط¬ط§ظ‡ط² ظ„ظ„ظ†ط´ط±\n\nًں“‌ ط§ظ„ظ†طµ ط§ظ„ط¹ط±ط¨ظٹ:\n{arabic_text}"
             send_to_telegram(final_video, caption)
 
             history.append(vid_id)
