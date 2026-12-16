@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 import os
+import re
 import json
 import asyncio
 import subprocess
 import requests
+import yt_dlp
 import edge_tts
 from faster_whisper import WhisperModel
 from deep_translator import GoogleTranslator
@@ -30,32 +32,52 @@ def save_history(history):
         json.dump(history, f, indent=2, ensure_ascii=False)
 
 
-def fetch_tiktok_videos(username, count=20):
-    url = "https://www.tikwm.com/api/user/posts"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-        "Accept": "application/json",
+def get_tiktok_video_ids(username):
+    # ط§ظ„ط·ط±ظٹظ‚ط© 1: ط¹ط¨ط± yt-dlp ط§ظ„ظ…ط¨ط§ط´ط± ظ„طµظپط­ط© طھظٹظƒ طھظˆظƒ
+    profile_url = f"https://www.tiktok.com/@{username}"
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "playlistend": 25,
     }
-    params = {"unique_id": username, "count": count, "cursor": 0}
-    resp = requests.get(url, params=params, headers=headers, timeout=30)
-    resp.raise_for_status()
-    payload = resp.json()
-    if payload.get("code") != 0:
-        raise RuntimeError(f"TikWM API error: {payload.get('msg')}")
-    return payload.get("data", {}).get("videos", [])
+    ids = []
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(profile_url, download=False)
+            for entry in info.get("entries", []):
+                vid_id = str(entry.get("id") or "")
+                dur = entry.get("duration")
+                if vid_id and (dur is None or dur <= MAX_DURATION_SECONDS):
+                    ids.append(vid_id)
+    except Exception as e:
+        print(f"yt-dlp profile fetch note: {e}")
+
+    if ids:
+        return list(dict.fromkeys(ids))
+
+    # ط§ظ„ط·ط±ظٹظ‚ط© 2: ظ‚ط±ط§ط،ط© ظ…ط¹ط±ظپط§طھ ط§ظ„ظپظٹط¯ظٹظˆظ‡ط§طھ ظ…ظ† HTML ط§ظ„طµظپط­ط© ظ…ط¨ط§ط´ط±ط© ظƒط¨ط¯ظٹظ„ ط§ط­طھظٹط§ط·ظٹ
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    resp = requests.get(profile_url, headers=headers, timeout=30)
+    found = re.findall(rf"/@{re.escape(username)}/video/(\d+)", resp.text)
+    if not found:
+        found = re.findall(r'"id":"(\d{18,20})"', resp.text)
+    return list(dict.fromkeys(found))
 
 
-def download_file(video_url, out_path):
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-        "Referer": "https://www.tikwm.com/",
+def download_tiktok_video(username, vid_id, out_path):
+    video_url = f"https://www.tiktok.com/@{username}/video/{vid_id}"
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "format": "mp4/best",
+        "outtmpl": out_path,
     }
-    with requests.get(video_url, headers=headers, stream=True, timeout=90) as r:
-        r.raise_for_status()
-        with open(out_path, "wb") as f:
-            for chunk in r.iter_content(chunk_size=65536):
-                if chunk:
-                    f.write(chunk)
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.download([video_url])
 
 
 def get_duration(file_path):
@@ -130,33 +152,32 @@ def send_to_telegram(video_path, caption):
 
 async def main():
     history = load_history()
-    videos = fetch_tiktok_videos(TIKTOK_USERNAME, count=25)
+    all_ids = get_tiktok_video_ids(TIKTOK_USERNAME)
+    new_ids = [vid for vid in all_ids if vid not in history]
 
-    selected = []
-    for v in videos:
-        vid_id = str(v.get("video_id") or v.get("id") or "")
-        duration = int(v.get("duration") or 0)
-        play_url = v.get("hdplay") or v.get("play")
-        if not vid_id or vid_id in history or not play_url:
-            continue
-        if duration > MAX_DURATION_SECONDS or duration < 8:
-            continue
-        selected.append((vid_id, play_url, v.get("title", "")))
-        if len(selected) >= MAX_VIDEOS_PER_RUN:
-            break
-
-    if not selected:
+    if not new_ids:
         print("No new TikTok videos found.")
         return
 
-    for vid_id, play_url, orig_title in selected:
+    processed_count = 0
+    for vid_id in new_ids:
+        if processed_count >= MAX_VIDEOS_PER_RUN:
+            break
+
         raw_video = f"raw_{vid_id}.mp4"
         arabic_audio = f"voice_{vid_id}.mp3"
         final_video = f"ready_{vid_id}.mp4"
 
         try:
             print(f"Downloading TikTok video: {vid_id}")
-            download_file(play_url, raw_video)
+            download_tiktok_video(TIKTOK_USERNAME, vid_id, raw_video)
+
+            dur = get_duration(raw_video)
+            if dur > MAX_DURATION_SECONDS or dur < 8:
+                print(f"Skipping {vid_id}: duration {dur}s out of range")
+                history.append(vid_id)
+                save_history(history)
+                continue
 
             print("Transcribing and translating...")
             arabic_text = transcribe_and_translate(raw_video)
@@ -178,8 +199,11 @@ async def main():
 
             history.append(vid_id)
             save_history(history)
+            processed_count += 1
             print(f"Done: {vid_id}")
 
+        except Exception as e:
+            print(f"Error on {vid_id}: {e}")
         finally:
             for f in [raw_video, arabic_audio, final_video]:
                 if os.path.exists(f):
