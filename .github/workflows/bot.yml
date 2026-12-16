@@ -33,13 +33,26 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
+          pip install --upgrade yt-dlp
           pip install -r requirements.txt
+
+      - name: Create cookies file if secret exists
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then
+            printf "%s" "$YT_COOKIES" > cookies.txt
+          fi
 
       - name: Run Dubbing Bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python main.py
+
+      - name: Clean temporary cookies
+        if: always()
+        run: rm -f cookies.txt
 
       - name: Save Processed History
         run: |
