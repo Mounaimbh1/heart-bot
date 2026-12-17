@@ -3,15 +3,14 @@
 """
 Saudi Funny Dubbing Bot — 100% free on GitHub Actions.
 
-- Removes original audio completely (no overlap/noise).
+- FULL original audio removal (no overlap/noise).
 - NO on-screen text/subtitles/names.
-- Saudi human-like voices (ar-SA-HamedNeural / ar-SA-ZariyahNeural).
-- Distinguishes speech vs laughter:
-    * Transcribes original speech (faster-whisper) -> translates/adapts to Saudi.
-    * Laughter markers become real human-like Saudi laugh clips.
-    * Non-speech clips get a Saudi comedic script with separate laugh segments.
-- Real timing sync: fits each line to its original/scene window naturally.
-- Supports YT_COOKIE/YT_COOKIES for TikTok/YouTube links.
+- Saudi human-like voices: ar-SA-HamedNeural / ar-SA-ZariyahNeural.
+- Separates speech from laughter: laughter markers become real Saudi laugh clips.
+- Real timing sync (fits dub lines to original/scene windows naturally).
+- Accepts /new, new/, new, جديد, and video URLs.
+- Sends immediate acknowledgment before downloading.
+- Reports 409 Conflict / empty updates clearly in logs & Telegram.
 """
 
 from __future__ import annotations
@@ -86,12 +85,12 @@ SA_MALE = "ar-SA-HamedNeural"
 SA_FEMALE = "ar-SA-ZariyahNeural"
 SA_FALLBACKS = [
     "ar-AE-HamdanNeural",
+    "ar-AE-FatimaNeural",
     "ar-KW-FahedNeural",
     "ar-EG-ShakirNeural",
     "ar-EG-SalmaNeural",
 ]
 
-# Emotion deltas: natural, not robotic
 EMO = {
     "neutral":   {"rate": 0.0, "pitch": 0.0, "vol": 0.0},
     "excited":   {"rate": 5.0, "pitch": 2.0, "vol": 6.0},
@@ -101,7 +100,7 @@ EMO = {
 }
 
 # --------------------------------------------------------------------------- #
-# Saudi colloquial adaptation
+# Saudi colloquial adaptation rules
 # --------------------------------------------------------------------------- #
 
 SAUDI_RULES = [
@@ -149,10 +148,6 @@ SAUDI_MARKERS = (
     "ما شاء", "طيب", "بس", "مو", "فيه", "وايد", "أبغى",
 )
 
-# --------------------------------------------------------------------------- #
-# Saudi funny script bank
-# --------------------------------------------------------------------------- #
-
 HOOK_LINES = [
     "يا جماعة الخير شوفوا هذا الكلب!",
     "وش هذا يا جماعة الخير!",
@@ -174,16 +169,13 @@ CTA_LINES = [
 ]
 
 GENERAL_LINES = [
-    # ultra short
     "يا ساتر!", "شوفوا!", "رهيب!", "فلة!", "يا زين!",
     "ما شاء الله!", "والله فلة!", "وش ذا؟!", "أقول وش!",
     "يا جماعة!", "الله يسعدك!", "منسدح من الضحك!",
-    # short
     "وش هذا يا جماعة!", "شوفوا هالمزيون!", "والله إنه فلة!",
     "يا زين هالكلب!", "ما شاء الله عليه!", "وش هالحركات!",
     "شوفوا النظرة!", "أقول تراه فاهم!", "شكله يبغى يسوي مشكلة!",
     "هذا فلة مو طبيعي!", "رهيب والله!", "يا جماعة الخير!",
-    # medium
     "يا جماعة شوفوا هذا الكلب وش يسوي!",
     "والله إنه يضحك من قلبي!",
     "شوفوا العضلات والثقة هذي!",
@@ -199,7 +191,6 @@ GENERAL_LINES = [
     "يا جماعة تراه يضحك علينا!",
     "هذا الكلب ما شاء الله عليه!",
     "شوفوا الثقة في النفس هذي!",
-    # longer
     "يا جماعة الخير شوفوا هذا الكلب وش يسوي الحين!",
     "والله إنه مضحك ويبغى يسوي مشكلة قدامنا!",
     "شوفوا هالحركات كأنه داخل بطولة عالمية!",
@@ -210,7 +201,7 @@ GENERAL_LINES = [
 
 HELP_TEXT = (
     "🤖 بوت الدبلجة السعودية الكوميدية\n\n"
-    "أرسل /new لتوليد فيديو مدبلج بالصوت السعودي فورًا.\n"
+    "أرسل /new أو new/ أو جديد لتوليد فيديو مدبلج بالصوت السعودي فورًا.\n"
     "أو أرسل رابط فيديو (TikTok/YouTube/Reels) وسأدبلجه بالصوت السعودي.\n"
     "أرسل /ping للتأكد من أن البوت يعمل."
 )
@@ -238,7 +229,9 @@ def tg(method: str, http_timeout: int = 60, **params):
     resp = requests.post(f"{API}/{method}", json=params, timeout=http_timeout)
     data = resp.json()
     if not data.get("ok"):
-        raise RuntimeError(f"Telegram {method} failed: {data.get('description')}")
+        desc = data.get("description")
+        err_code = data.get("error_code")
+        raise RuntimeError(f"Telegram {method} failed ({err_code}): {desc}")
     return data["result"]
 
 
@@ -297,7 +290,6 @@ def prepare_yt_cookies(workdir: Path) -> Path | None:
     cookie_file = workdir / "cookies.txt"
     try:
         text = raw
-        # Try base64 decode if needed
         if "# Netscape" not in text and "\t" not in text and " " not in text and len(text) > 80:
             try:
                 decoded = base64.b64decode(text).decode("utf-8", errors="ignore")
@@ -328,7 +320,7 @@ def prepare_yt_cookies(workdir: Path) -> Path | None:
 
 
 # --------------------------------------------------------------------------- #
-# Clip source (100% free, no API keys)
+# Clip source (free, no API keys)
 # --------------------------------------------------------------------------- #
 
 SUBREDDITS = [
@@ -501,7 +493,7 @@ def download_custom_url(url: str, workdir: Path) -> Path:
 
 
 # --------------------------------------------------------------------------- #
-# Speech transcription + Saudi adaptation
+# Speech transcription + Saudi adaptation + laugh detection
 # --------------------------------------------------------------------------- #
 
 LAUGH_MARKER_RE = re.compile(
@@ -532,4 +524,723 @@ def latin_ratio(text: str) -> float:
     letters = [c for c in text if c.isalpha()]
     if not letters:
         return 0.0
-   
+    lat = sum(1 for c in letters if c.isascii())
+    return lat / len(letters)
+
+
+def translate_to_arabic(text: str, src_lang: str) -> str:
+    if not text or src_lang == "ar":
+        return text
+    try:
+        from deep_translator import GoogleTranslator, MyMemoryTranslator
+        lang_map = {"zh": "zh-CN", "iw": "he", "jw": "jv"}
+        src = lang_map.get(src_lang, src_lang)
+        try:
+            return GoogleTranslator(source=src, target="ar").translate(text)
+        except Exception:
+            return MyMemoryTranslator(source=src, target="ar").translate(text)
+    except Exception as exc:
+        log.warning("translation failed: %s", exc)
+        return text
+
+
+def adapt_to_saudi(text: str) -> str:
+    out = (text or "").strip()
+    if not out:
+        return out
+    for pat, rep in SAUDI_RULES:
+        out = re.sub(pat, rep, out)
+    out = re.sub(r"[\"«»“”]", "", out).strip()
+    if not out:
+        return out
+    if not any(m in out for m in SAUDI_MARKERS):
+        if out.endswith("؟") or out.endswith("?"):
+            out = "وش " + out
+        else:
+            out = "يا جماعة، " + out
+    return out
+
+
+def transcribe_segments(video: Path, workdir: Path):
+    try:
+        wav16k = workdir / "audio16k.wav"
+        run([
+            "ffmpeg", "-y", "-i", str(video),
+            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+            str(wav16k),
+        ], timeout=300, cwd=workdir)
+
+        from faster_whisper import WhisperModel
+        model = WhisperModel(
+            WHISPER_MODEL,
+            device="cpu",
+            compute_type="int8",
+            download_root=str(CACHE_DIR / "whisper"),
+        )
+        kwargs = dict(beam_size=1, condition_on_previous_text=False, vad_filter=True)
+        try:
+            seg_iter, info = model.transcribe(str(wav16k), **kwargs)
+        except Exception:
+            kwargs.pop("vad_filter")
+            seg_iter, info = model.transcribe(str(wav16k), **kwargs)
+
+        segments = []
+        for s in seg_iter:
+            text = (s.text or "").strip()
+            if text:
+                segments.append({
+                    "start": float(s.start),
+                    "end": float(s.end),
+                    "text": text,
+                })
+        lang = (getattr(info, "language", None) or "").lower()
+        return segments, lang
+    except Exception as exc:
+        log.warning("transcription failed: %s", exc)
+        return [], ""
+
+
+# --------------------------------------------------------------------------- #
+# Saudi TTS + laugh cache
+# --------------------------------------------------------------------------- #
+
+async def _edge_save(text: str, voice: str, out_mp3: Path,
+                     rate: str, pitch: str, volume: str):
+    import edge_tts
+    comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, volume=volume)
+    audio = bytearray()
+    async for chunk in comm.stream():
+        if chunk["type"] == "audio":
+            audio.extend(chunk["data"])
+    out_mp3.write_bytes(audio)
+
+
+def infer_emotion(text: str) -> str:
+    t = text.strip()
+    if any(k in t for k in ("وش", "ليش", "يا ساتر", "شوفوا", "والله")) or t.endswith("!"):
+        return "excited"
+    if "..." in t:
+        return "suspense"
+    if "؟" in t or "?" in t:
+        return "sarcastic"
+    return "neutral"
+
+
+def synth_tts(text: str, out_mp3: Path, voice_hint: int = 0) -> bool:
+    emo_name = infer_emotion(text)
+    emo = EMO.get(emo_name, EMO["neutral"])
+
+    rate = max(-10.0, min(12.0, emo["rate"]))
+    pitch = max(-4.0, min(5.0, emo["pitch"]))
+    vol = max(-5.0, min(12.0, emo["vol"]))
+
+    rate_s = f"{rate:+.0f}%"
+    pitch_s = f"{pitch:+.0f}Hz"
+    vol_s = f"{vol:+.0f}%"
+
+    primary = SA_MALE if voice_hint % 2 == 0 else SA_FEMALE
+    voices = [primary, SA_FEMALE if primary == SA_MALE else SA_MALE] + SA_FALLBACKS
+
+    tried = set()
+    for v in voices:
+        if v in tried:
+            continue
+        tried.add(v)
+        for attempt in range(2):
+            try:
+                asyncio.run(_edge_save(text, v, out_mp3, rate_s, pitch_s, vol_s))
+                if out_mp3.exists() and out_mp3.stat().st_size > 1000:
+                    return True
+            except Exception as exc:
+                log.warning("edge-tts %s attempt %d failed: %s", v, attempt + 1, exc)
+                time.sleep(1.0 + attempt)
+
+    try:
+        from gtts import gTTS
+        gTTS(text=text, lang="ar", slow=False).save(str(out_mp3))
+        return out_mp3.exists()
+    except Exception as exc:
+        log.error("gTTS fallback failed: %s", exc)
+        return False
+
+
+def ensure_laugh_cache():
+    specs = [
+        ("sa_laugh_m1", "ههههههههههه", SA_MALE, "+4%", "+0Hz"),
+        ("sa_laugh_f1", "هاهاهاهاهاها", SA_FEMALE, "+5%", "+0Hz"),
+        ("sa_laugh_m2", "هههههههه والله فلة", SA_MALE, "+3%", "+0Hz"),
+        ("sa_laugh_f2", "هاهاهاها من جد", SA_FEMALE, "+4%", "+0Hz"),
+    ]
+    for name, text, voice, rate, pitch in specs:
+        mp3 = LAUGH_DIR / f"{name}.mp3"
+        wav = LAUGH_DIR / f"{name}.wav"
+        if wav.exists() and wav.stat().st_size > 2000:
+            continue
+        try:
+            asyncio.run(_edge_save(text, voice, mp3, rate, pitch, "+0%"))
+            run([
+                "ffmpeg", "-y", "-i", str(mp3),
+                "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le", str(wav),
+            ], timeout=120, check=False)
+        except Exception as exc:
+            log.warning("laugh cache %s failed: %s", name, exc)
+
+
+def get_laugh_wav(workdir: Path, hint: int = 0) -> Path | None:
+    ensure_laugh_cache()
+    files = sorted(LAUGH_DIR.glob("sa_laugh_*.wav"))
+    if not files:
+        return None
+    return files[hint % len(files)]
+
+
+def wav_to_pcm(path: Path) -> array:
+    with wave.open(str(path), "rb") as wf:
+        return array("h", wf.readframes(wf.getnframes()))
+
+
+def trim_silence_pcm(pcm: array, threshold: int = 260) -> array:
+    if not pcm:
+        return pcm
+    start = 0
+    end = len(pcm)
+    while start < end and abs(pcm[start]) < threshold:
+        start += 1
+    while end > start and abs(pcm[end - 1]) < threshold:
+        end -= 1
+    start = max(0, start - 300)
+    end = min(len(pcm), end + 600)
+    return pcm[start:end]
+
+
+def fit_audio_to_window(src_wav: Path, dst_wav: Path, target_dur: float, cwd: Path):
+    src_dur = probe_duration(src_wav, cwd=cwd)
+    if src_dur <= 0.05:
+        run([
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+            "-t", f"{max(target_dur, 0.1):.3f}",
+            "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "1", str(dst_wav),
+        ], timeout=120, cwd=cwd)
+        return
+
+    tempo = 1.0
+    if src_dur > target_dur * 1.03:
+        tempo = min(src_dur / target_dur, 1.28)
+
+    filters = []
+    if abs(tempo - 1.0) > 0.01:
+        filters.append(f"atempo={tempo:.4f}")
+    filters.append("apad")
+    filters.append(f"atrim=0:{target_dur:.3f}")
+    if target_dur > 0.15:
+        filters.append("afade=t=in:st=0:d=0.01")
+        filters.append(f"afade=t=out:st={max(0.0, target_dur - 0.04):.3f}:d=0.04")
+
+    run([
+        "ffmpeg", "-y", "-i", str(src_wav),
+        "-af", ",".join(filters),
+        "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le",
+        str(dst_wav),
+    ], timeout=180, cwd=cwd)
+
+
+def detect_scene_cuts(video: Path, max_dur: float = 90.0) -> list[float]:
+    out = run([
+        "ffmpeg", "-i", str(video), "-t", f"{max_dur}",
+        "-vf", "select='gt(scene,0.28)',showinfo",
+        "-f", "null", "-",
+    ], timeout=120, check=False)
+    cuts = []
+    for m in re.finditer(r"pts_time:([0-9.]+)", out):
+        try:
+            ts = float(m.group(1))
+            if ts > 0.4:
+                cuts.append(ts)
+        except Exception:
+            pass
+    uniq = []
+    for c in cuts:
+        if not uniq or c - uniq[-1] > 1.0:
+            uniq.append(c)
+    return uniq
+
+
+# --------------------------------------------------------------------------- #
+# Build synchronized Saudi dub (speech vs laugh separated)
+# --------------------------------------------------------------------------- #
+
+def build_dub_audio(video: Path, clip_dur: float, segments: list[dict],
+                    workdir: Path) -> tuple[Path, float]:
+    sr = 44100
+    timed_clips: list[tuple[float, Path]] = []
+
+    if segments:
+        log.info("Speech mode: %d segments", len(segments))
+        for idx, seg in enumerate(segments[:35]):
+            start = max(0.0, seg["start"])
+            end = min(clip_dur, seg["end"])
+            window = end - start
+            if window < 0.30:
+                continue
+
+            raw_text = seg.get("text", "")
+            has_laugh = has_laugh_marker(raw_text)
+            speech_text = strip_laugh_markers(raw_text)
+
+            # If segment is ONLY laughter (or almost only): put human laugh clip
+            if has_laugh and (not speech_text or len(speech_text.split()) <= 1):
+                laugh_path = get_laugh_wav(workdir, idx)
+                if laugh_path:
+                    fit_wav = workdir / f"laugh_{idx:02d}_fit.wav"
+                    fit_audio_to_window(laugh_path, fit_wav, window, workdir)
+                    timed_clips.append((start, fit_wav))
+                continue
+
+            if not speech_text:
+                continue
+
+            # Translate to Arabic if needed
+            if seg.get("lang") and seg["lang"] != "ar":
+                speech_text = translate_to_arabic(speech_text, seg["lang"])
+            darija = adapt_to_saudi(speech_text)
+            if not darija:
+                continue
+
+            # If speech is still mostly Latin, skip it to avoid English leakage
+            if latin_ratio(darija) > 0.55:
+                log.info("skip latin-like segment: %s", darija[:50])
+                continue
+
+            mp3 = workdir / f"seg_{idx:02d}.mp3"
+            raw_wav = workdir / f"seg_{idx:02d}_raw.wav"
+            fit_wav = workdir / f"seg_{idx:02d}_fit.wav"
+
+            # If both speech and laugh in same window, split window 70/30
+            speech_window = window
+            if has_laugh and window >= 1.2:
+                speech_window = max(0.7, window * 0.72)
+
+            if not synth_tts(darija, mp3, voice_hint=idx):
+                continue
+
+            run([
+                "ffmpeg", "-y", "-i", str(mp3),
+                "-ar", str(sr), "-ac", "1", "-c:a", "pcm_s16le",
+                str(raw_wav),
+            ], timeout=120, cwd=workdir, check=False)
+
+            pcm = trim_silence_pcm(wav_to_pcm(raw_wav))
+            if len(pcm) > 400:
+                with wave.open(str(raw_wav), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(pcm.tobytes())
+
+            fit_audio_to_window(raw_wav, fit_wav, speech_window, workdir)
+            timed_clips.append((start, fit_wav))
+
+            # Add laugh clip after speech inside remaining window
+            if has_laugh and window >= 1.2:
+                laugh_path = get_laugh_wav(workdir, idx + 1)
+                if laugh_path:
+                    laugh_window = max(0.35, window - speech_window)
+                    laugh_wav = workdir / f"laugh_{idx:02d}_fit.wav"
+                    fit_audio_to_window(laugh_path, laugh_wav, laugh_window, workdir)
+                    timed_clips.append((start + speech_window, laugh_wav))
+
+        total_dur = clip_dur
+
+    else:
+        log.info("Reaction mode: no speech detected -> Saudi comedic dub + laughs")
+        cuts = detect_scene_cuts(video, max_dur=clip_dur)
+
+        # Choose number of items based on duration (~1 item per 2.4-3.2s)
+        n_items = max(2, min(10, int(round(clip_dur / 2.8))))
+
+        if cuts:
+            anchors = [0.25]
+            for c in cuts:
+                if 0.6 < c < clip_dur - 0.8:
+                    anchors.append(c)
+            step = clip_dur / (n_items + 0.5)
+            while len(anchors) < n_items:
+                anchors.append(min(clip_dur - 1.0, anchors[-1] + step))
+            anchors = sorted(anchors)[:n_items]
+        else:
+            slot = clip_dur / n_items
+            anchors = [i * slot + 0.2 for i in range(n_items)]
+
+        hook = random.choice(HOOK_LINES)
+        cta = random.choice(CTA_LINES)
+        pool = GENERAL_LINES[:]
+        random.shuffle(pool)
+
+        # Build alternating speech / laugh items
+        items = [("speech", hook)]
+        for i in range(1, max(1, n_items - 1)):
+            if i == n_items - 1 and n_items >= 3:
+                items.append(("speech", cta))
+            elif i % 2 == 0:
+                items.append(("laugh", None))
+            else:
+                items.append(("speech", pool[(i - 1) % len(pool)]))
+
+        for idx, (start_t, (kind, line)) in enumerate(zip(anchors, items)):
+            next_start = anchors[idx + 1] if idx + 1 < len(anchors) else clip_dur
+            window = max(0.6, min(next_start - start_t - 0.06, 4.0))
+
+            if kind == "laugh":
+                laugh_path = get_laugh_wav(workdir, idx)
+                if not laugh_path:
+                    continue
+                fit_wav = workdir / f"react_laugh_{idx:02d}.wav"
+                spoken = probe_duration(laugh_path, cwd=workdir)
+                target = min(window, max(0.6, spoken + 0.05))
+                fit_audio_to_window(laugh_path, fit_wav, target, workdir)
+                timed_clips.append((start_t, fit_wav))
+            else:
+                mp3 = workdir / f"react_{idx:02d}.mp3"
+                raw_wav = workdir / f"react_{idx:02d}_raw.wav"
+                fit_wav = workdir / f"react_{idx:02d}_fit.wav"
+
+                if not synth_tts(line, mp3, voice_hint=idx):
+                    continue
+
+                run([
+                    "ffmpeg", "-y", "-i", str(mp3),
+                    "-ar", str(sr), "-ac", "1", "-c:a", "pcm_s16le",
+                    str(raw_wav),
+                ], timeout=120, cwd=workdir, check=False)
+
+                pcm = trim_silence_pcm(wav_to_pcm(raw_wav))
+                if len(pcm) > 400:
+                    with wave.open(str(raw_wav), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sr)
+                        wf.writeframes(pcm.tobytes())
+
+                spoken_dur = probe_duration(raw_wav, cwd=workdir)
+                target = min(window, max(0.6, spoken_dur + 0.08))
+                if spoken_dur > window * 1.05:
+                    target = window
+                fit_audio_to_window(raw_wav, fit_wav, target, workdir)
+                timed_clips.append((start_t, fit_wav))
+
+        total_dur = clip_dur
+
+    if not timed_clips:
+        silent = workdir / "dub_silent.wav"
+        run([
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+            "-t", f"{clip_dur:.3f}",
+            "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "1", str(silent),
+        ], timeout=120, cwd=workdir)
+        return silent, clip_dur
+
+    inputs = []
+    filters = []
+    mix_labels = []
+    for i, (start, path) in enumerate(timed_clips):
+        inputs.append(str(path))
+        delay_ms = int(max(0, start) * 1000)
+        filters.append(f"[{i}:a]adelay={delay_ms}:all=1[v{i}]")
+        mix_labels.append(f"[v{i}]")
+
+    mix_chain = "".join(mix_labels) + f"amix=inputs={len(mix_labels)}:duration=longest:normalize=0"
+    filters.append(
+        f"{mix_chain},apad,atrim=0:{clip_dur:.3f},"
+        "highpass=f=65,"
+        "equalizer=f=240:t=q:w=1.0:g=1.2,"
+        "acompressor=threshold=-18dB:ratio=2.5:attack=15:release=150:makeup=2,"
+        "loudnorm=I=-14:TP=-1.5:LRA=11[outv]"
+    )
+
+    dub_wav = workdir / "dub_voice.wav"
+    cmd = ["ffmpeg", "-y"]
+    for p in inputs:
+        cmd += ["-i", p]
+    cmd += [
+        "-filter_complex", ";".join(filters),
+        "-map", "[outv]",
+        "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le",
+        str(dub_wav),
+    ]
+    run(cmd, timeout=600, cwd=workdir)
+    return dub_wav, clip_dur
+
+
+# --------------------------------------------------------------------------- #
+# Final render: NO original audio, NO text/subtitles
+# --------------------------------------------------------------------------- #
+
+def render_final_video(input_video: Path, dub_wav: Path, total_dur: float,
+                       workdir: Path) -> Path:
+    out = workdir / "output.mp4"
+
+    video_fc = (
+        "[0:v]split=2[bgsrc][fgsrc];"
+        "[bgsrc]scale=1080:1920:force_original_aspect_ratio=increase,"
+        "crop=1080:1920,boxblur=20:5,eq=brightness=-0.16[bg];"
+        "[fgsrc]scale=1020:-2:force_original_aspect_ratio=decrease[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2-60[vout]"
+    )
+
+    # Map ONLY video from input 0 and ONLY dub audio from input 1
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", str(input_video),
+        "-i", str(dub_wav),
+        "-filter_complex", video_fc,
+        "-map", "[vout]",
+        "-map", "1:a:0",
+        "-t", f"{total_dur:.3f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-movflags", "+faststart",
+        "-shortest",
+        str(out),
+    ]
+    run(cmd, timeout=1800, cwd=workdir)
+
+    if not out.exists() or out.stat().st_size < 10_000:
+        raise RuntimeError("فشل إنتاج الفيديو النهائي")
+    return out
+
+
+def shrink_if_needed(src: Path, workdir: Path) -> Path:
+    if src.stat().st_size <= TG_MAX_UPLOAD:
+        return src
+    dst = workdir / "output_small.mp4"
+    for crf, height in ((29, 1280), (33, 960), (36, 720)):
+        try:
+            run([
+                "ffmpeg", "-y", "-i", str(src),
+                "-vf", f"scale=-2:{height}",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+                "-c:a", "copy", "-movflags", "+faststart",
+                str(dst),
+            ], timeout=1200)
+        except Exception:
+            continue
+        if dst.exists() and dst.stat().st_size <= TG_MAX_UPLOAD:
+            return dst
+    return src
+
+
+def send_video(chat_id: str, path: Path, caption: str):
+    with open(path, "rb") as fh:
+        resp = requests.post(
+            f"{API}/sendVideo",
+            data={"chat_id": chat_id, "caption": caption[:1000], "supports_streaming": "true"},
+            files={"video": (path.name, fh, "video/mp4")},
+            timeout=900,
+        )
+    data = resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"sendVideo failed: {data.get('description')}")
+
+
+# --------------------------------------------------------------------------- #
+# Main generation job
+# --------------------------------------------------------------------------- #
+
+def generate_dubbed_video(state: dict, target_chat: str,
+                          custom_url: str | None = None, is_auto: bool = False):
+    workdir = Path(tempfile.mkdtemp(prefix="dub_", dir=str(CACHE_DIR)))
+    try:
+        # Immediate acknowledgment so user always sees response
+        if not is_auto:
+            send_message(target_chat, "✅ وصلني طلبك! جارٍ تجهيز الدبلجة السعودية...")
+
+        clip_path = None
+        clip_id = None
+
+        if custom_url:
+            log.info("downloading custom url: %s", custom_url)
+            try:
+                clip_path = download_custom_url(custom_url, workdir)
+                clip_id = f"url_{int(time.time())}"
+            except Exception as exc:
+                log.warning("custom url failed: %s", exc)
+                send_message(
+                    target_chat,
+                    f"⚠️ تعذر تنزيل الرابط: {exc}\nسأستخدم مقطعًا تلقائيًا بدلًا منه.",
+                )
+
+        if clip_path is None:
+            clip_path, clip_id = pick_and_download_clip(state, workdir)
+
+        normalized = workdir / "input.mp4"
+        if clip_path.resolve() != normalized.resolve():
+            run([
+                "ffmpeg", "-y", "-i", str(clip_path),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                "-c:a", "aac", "-b:a", "128k", str(normalized),
+            ], timeout=600, cwd=workdir, check=False)
+            if normalized.exists():
+                clip_path = normalized
+
+        clip_dur = probe_duration(clip_path, cwd=workdir)
+        if clip_dur < 1.5:
+            raise RuntimeError("مدة الفيديو قصيرة جدًا.")
+
+        if clip_dur > 90:
+            clip_dur = 90.0
+            trimmed = workdir / "trimmed.mp4"
+            run(["ffmpeg", "-y", "-i", str(clip_path), "-t", "90", "-c", "copy", str(trimmed)],
+                timeout=300, cwd=workdir, check=False)
+            if trimmed.exists():
+                clip_path = trimmed
+
+        segments, src_lang = transcribe_segments(clip_path, workdir)
+        for seg in segments:
+            seg["lang"] = src_lang
+        log.info("detected %d speech segments (lang=%s)", len(segments), src_lang)
+
+        dub_wav, total_dur = build_dub_audio(clip_path, clip_dur, segments, workdir)
+        out = render_final_video(clip_path, dub_wav, total_dur, workdir)
+        out = shrink_if_needed(out, workdir)
+
+        if out.stat().st_size > TG_MAX_UPLOAD:
+            raise RuntimeError("حجم الفيديو النهائي يتجاوز 50MB.")
+
+        state["seen_clips"] = (list(state.get("seen_clips") or []) + [clip_id])[-200:]
+        if is_auto:
+            state["last_auto_gen"] = int(time.time())
+        save_state(state)
+
+        caption = "🎙️ دبلجة سعودية كوميدية | أرسل /new لفيديو جديد"
+        send_video(target_chat, out, caption)
+        send_message(target_chat, "✅ تم إرسال الفيديو المدبلج بنجاح!")
+
+    except Exception as exc:
+        log.exception("generation failed")
+        send_message(target_chat, f"❌ فشل إنتاج الدبلجة:\n{exc}")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #
+# Telegram updates
+# --------------------------------------------------------------------------- #
+
+def get_updates(offset: int):
+    params = {"timeout": 0, "limit": 100, "allowed_updates": ["message"]}
+    if offset:
+        params["offset"] = offset
+    return tg("getUpdates", http_timeout=30, **params) or []
+
+
+def handle_update(update: dict, state: dict):
+    msg = update.get("message") or update.get("edited_message")
+    if not msg:
+        return None
+
+    chat = msg.get("chat") or {}
+    chat_id = str(chat.get("id"))
+    chat_type = chat.get("type", "")
+    text = (msg.get("text") or msg.get("caption") or "").strip()
+    norm = text.strip().lower()
+
+    log.info("incoming chat_id=%s type=%s configured=%s text=%s",
+             chat_id, chat_type, CHAT_ID, text[:60])
+
+    if chat_id != str(CHAT_ID) and chat_type != "private":
+        log.info("ignoring unauthorised chat %s", chat_id)
+        return None
+
+    if norm.startswith("/ping") or norm == "ping":
+        send_message(chat_id, "pong ✅ البوت يعمل")
+        return None
+
+    if norm.startswith("/start") or norm.startswith("/help") or norm == "help":
+        send_message(chat_id, HELP_TEXT)
+        return None
+
+    # Accept /new, new/, new, جديد, /جديد, جديد/
+    clean_cmd = norm.strip("/").strip()
+    if clean_cmd in ("new", "جديد", "فيديو"):
+        return {"chat_id": chat_id, "custom_url": None}
+
+    url_match = re.search(r"https?://\S+", text)
+    if url_match:
+        return {"chat_id": chat_id, "custom_url": url_match.group(0)}
+
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Entrypoint
+# --------------------------------------------------------------------------- #
+
+def main():
+    try:
+        tg("deleteWebhook")
+        log.info("webhook cleared")
+    except Exception as exc:
+        log.warning("deleteWebhook failed: %s", exc)
+
+    state = load_state()
+    offset = int(state.get("offset") or 0)
+    processed = set(state.get("processed") or [])
+    log.info("state loaded: offset=%s seen_clips=%d processed=%d",
+             offset, len(state.get("seen_clips") or []), len(processed))
+
+    pending_jobs = []
+    try:
+        updates = get_updates(offset)
+        log.info("getUpdates returned %d update(s)", len(updates))
+    except Exception as exc:
+        log.error("getUpdates failed: %s", exc)
+        # Surface conflict / auth issues to the user instead of silent green
+        if "409" in str(exc) or "Conflict" in str(exc):
+            send_message(
+                CHAT_ID,
+                "⚠️ تعارض في البوت (409 Conflict): هناك Workflow قديم أو نسخة أخرى "
+                "تستخدم نفس TELEGRAM_BOT_TOKEN وتقرأ الرسائل بدلًا من هذا البوت. "
+                "احذف أي Workflow قديم من .github/workflows.",
+            )
+        else:
+            send_message(CHAT_ID, f"⚠️ خطأ في getUpdates: {exc}")
+        updates = []
+
+    for upd in updates:
+        uid = int(upd.get("update_id", 0))
+        if uid not in processed:
+            try:
+                job = handle_update(upd, state)
+                if job:
+                    pending_jobs.append(job)
+            except Exception:
+                log.exception("error handling update %s", uid)
+            processed.add(uid)
+
+        offset = max(offset, uid + 1)
+        state["offset"] = offset
+        state["processed"] = sorted(processed)[-200:]
+        save_state(state)
+
+    if pending_jobs:
+        for job in pending_jobs[:2]:
+            generate_dubbed_video(
+                state,
+                job["chat_id"],
+                custom_url=job.get("custom_url"),
+                is_auto=False,
+            )
+        if len(pending_jobs) > 2:
+            send_message(CHAT_ID, "⚠️ وصلت عدة طلبات؛ أنجزت أول طلبين.")
+        return
+
+    if AUTO_GENERATE:
+        last = int(state.get("last_auto_gen") or 0)
+        if time.time() - last >= AUTO_INTERVAL_HOURS * 3600:
+            generate_dubbed_video(state, CHAT_ID, is_auto=True)
+
+    log.info("run finished.")
+
+
+if __name__ == "__main__":
+    main()
