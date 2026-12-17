@@ -2,7 +2,7 @@ name: telegram-dub-bot
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -48,6 +48,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          YT_COOKIE: ${{ secrets.YT_COOKIE }}
           AUTO_GENERATE: "1"
           AUTO_INTERVAL_HOURS: "6"
           WHISPER_MODEL: "tiny"
