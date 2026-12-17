@@ -3,16 +3,6 @@
 """
 Telegram auto-dubbing bot — 100% free stack.
 Stack: faster-whisper (ASR) + deep-translator (MT) + edge-tts (TTS) + ffmpeg (mux).
-
-Required env:
-    TELEGRAM_BOT_TOKEN
-    TELEGRAM_CHAT_ID      -> القناة/الشات الوحيد المسموح له
-Optional env:
-    TARGET_LANG           (default: ar)
-    WHISPER_MODEL         (default: small)
-    TTS_VOICE             (default: voice mapped from TARGET_LANG)
-    MAX_DURATION          (default: 600 seconds)
-    STATE_FILE            (default: bot_state.json)
 """
 
 from __future__ import annotations
@@ -61,8 +51,8 @@ TARGET_LANG = os.environ.get("TARGET_LANG", "ar").lower()
 TTS_VOICE = os.environ.get("TTS_VOICE", "").strip()
 MAX_DURATION = int(os.environ.get("MAX_DURATION", "600"))
 
-TG_MAX_DOWNLOAD = 20 * 1024 * 1024   # Telegram Bot API getFile limit
-TG_MAX_UPLOAD = 50 * 1024 * 1024     # Telegram Bot API sendVideo limit
+TG_MAX_DOWNLOAD = 20 * 1024 * 1024
+TG_MAX_UPLOAD = 50 * 1024 * 1024
 MAX_SEGMENTS = 400
 
 VOICES = {
@@ -120,9 +110,9 @@ def run(cmd, timeout: int = 1800, check: bool = True) -> str:
     return proc.stdout or ""
 
 
-def tg(method: str, timeout: int = 60, **params):
+def tg(method: str, http_timeout: int = 60, **params):
     """Call a Telegram Bot API method."""
-    resp = requests.post(f"{API}/{method}", json=params, timeout=timeout)
+    resp = requests.post(f"{API}/{method}", json=params, timeout=http_timeout)
     data = resp.json()
     if not data.get("ok"):
         raise RuntimeError(f"Telegram {method} failed: {data.get('description')}")
@@ -201,7 +191,7 @@ def get_updates(offset: int):
     params = {"timeout": 0, "limit": 100, "allowed_updates": ["message"]}
     if offset:
         params["offset"] = offset
-    return tg("getUpdates", timeout=30, **params) or []
+    return tg("getUpdates", http_timeout=30, **params) or []
 
 
 def download_telegram_file(file_id: str, dest: Path) -> Path:
@@ -328,7 +318,6 @@ def _translate_chunk(chunk: str, src: str, tgt: str) -> str:
     src_code = LANG_MAP.get(src, src)
     tgt_code = LANG_MAP.get(tgt, tgt)
 
-    # 1) Google (free endpoint via deep-translator)
     for attempt in range(3):
         try:
             return GoogleTranslator(source=src_code or "auto", target=tgt_code).translate(chunk)
@@ -336,7 +325,6 @@ def _translate_chunk(chunk: str, src: str, tgt: str) -> str:
             log.warning("Google translate attempt %d failed: %s", attempt + 1, exc)
             time.sleep(2 + attempt * 3)
 
-    # 2) MyMemory fallback (500 chars per request)
     try:
         pieces = [chunk[i:i + 450] for i in range(0, len(chunk), 450)]
         out = [
@@ -381,7 +369,6 @@ def tts_to_file(text: str, voice: str, out_path: Path, retries: int = 3) -> bool
             log.warning("edge-tts attempt %d failed: %s", attempt + 1, exc)
             time.sleep(3 + attempt * 3)
 
-    # Fallback: gTTS
     try:
         from gtts import gTTS
         gTTS(text=text, lang=voice[:2], slow=False).save(str(out_path))
@@ -392,7 +379,6 @@ def tts_to_file(text: str, voice: str, out_path: Path, retries: int = 3) -> bool
 
 
 def _atempo_chain(tempo: float):
-    """Build a chain of atempo filters (each in the 0.5–2.0 range)."""
     filters = []
     while tempo > 2.0:
         filters.append("atempo=2.0")
@@ -413,7 +399,6 @@ def make_silence(duration: float, out_wav: Path):
 
 
 def render_segment(text: str, out_wav: Path, window: float, tts_mp3: Path, voice: str) -> bool:
-    """Synthesize `text` and fit it exactly into `window` seconds."""
     if window <= 0.05 or not tts_to_file(text, voice, tts_mp3):
         return False
 
@@ -446,7 +431,6 @@ def render_segment(text: str, out_wav: Path, window: float, tts_mp3: Path, voice
 
 
 def build_dub_audio(segments, total_duration: float, voice: str, workdir: Path) -> Path:
-    """Assemble a dubbed track perfectly aligned with the original timeline."""
     parts = []
     cursor = 0.0
 
@@ -546,7 +530,6 @@ def mux_video(video: Path, audio: Path, srt: Path | None, out: Path, tgt_lang: s
 
 
 def shrink_video(src: Path, dst: Path) -> Path:
-    """Re-encode down until the file fits Telegram's 50MB upload limit."""
     for crf, height in ((28, 720), (32, 540), (36, 480)):
         try:
             run([
