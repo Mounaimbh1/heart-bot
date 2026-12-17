@@ -2,8 +2,8 @@ name: telegram-dub-bot
 
 on:
   schedule:
-    - cron: "0 */6 * * *"      # فيديو جديد كل 6 ساعات (4 يوميًا)
-  workflow_dispatch:            # تشغيل يدوي فوري
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
 
 concurrency:
   group: telegram-dub-bot
@@ -35,10 +35,12 @@ jobs:
       - name: Install Python deps
         run: pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Cache work dir
+      - name: Cache models + work dir
         uses: actions/cache@v4
         with:
-          path: ~/.cache/dubbot
+          path: |
+            ~/.cache/dubbot
+            ~/.cache/huggingface
           key: dubbot-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
           restore-keys: dubbot-${{ runner.os }}-
 
@@ -47,6 +49,8 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           AUTO_GENERATE: "1"
+          AUTO_INTERVAL_HOURS: "6"
+          WHISPER_MODEL: "tiny"
         run: python bot.py
 
       - name: Commit state
