@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Moroccan Darija Funny Shorts Bot — 100% free stack on GitHub Actions.
-Features:
-  - Real moving funny/AI clips (PullPush / Reddit public JSON / yt-dlp)
-  - Moroccan Darija voices (ar-MA-JamalNeural / ar-MA-MounaNeural)
-  - Expressive per-line prosody (rate/pitch/volume) for comedic interaction
-  - Synthesized comedic SFX (vine boom, boing, whoosh, scratch, pop, riser)
-  - Scene-cut detection via ffmpeg to react to video motion
-  - Optional speech transcription (faster-whisper tiny) + MSA->Moroccan Darija adaptation
-  - Burned-in synchronized Moroccan ASS subtitles + Telegram delivery
+Realistic Moroccan Darija Dubbing Bot (100% free on GitHub Actions).
+
+Key behavior:
+- NO on-screen text/subtitles/names at all.
+- Keeps original video music/SFX/tone as a ducked background bed under the dub.
+- If original video has speech: transcribe with faster-whisper, adapt to Moroccan
+  Darija, synthesize human-like Moroccan voice, and align each line EXACTLY to
+  the original segment start/end using atempo + trim/pad for true sync.
+- If original video has no speech: generate a scene-timed Moroccan Darija comedic
+  dub calibrated to clip duration and scene cuts so nothing is too fast or slow.
+- Natural prosody with ar-MA-JamalNeural / ar-MA-MounaNeural (+ fallbacks), mild
+  emotion adjustments, no robotic pitch jumps.
+- Supports YT_COOKIE for TikTok/YouTube downloading.
 """
 
 from __future__ import annotations
@@ -22,12 +26,12 @@ import os
 import random
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 import wave
+from array import array
 from pathlib import Path
 
 import requests
@@ -41,7 +45,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)-7s | %(message)s",
     stream=sys.stdout,
 )
-log = logging.getLogger("funny_darija")
+log = logging.getLogger("darija_dub")
 
 BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
 CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
@@ -51,7 +55,7 @@ if not BOT_TOKEN or not CHAT_ID:
     sys.exit(1)
 
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-FILE_API = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
+YT_COOKIE = (os.environ.get("YT_COOKIE") or "").strip()
 
 STATE_PATH = Path(os.environ.get("STATE_FILE", "bot_state.json"))
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "dubbot"
@@ -61,7 +65,6 @@ AUTO_GENERATE = os.environ.get("AUTO_GENERATE", "1") == "1"
 AUTO_INTERVAL_HOURS = float(os.environ.get("AUTO_INTERVAL_HOURS", "6"))
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
 
-TG_MAX_DOWNLOAD = 20 * 1024 * 1024
 TG_MAX_UPLOAD = 50 * 1024 * 1024
 
 BROWSER_UA = (
@@ -69,90 +72,80 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
-# أصوات مغربية أصلية مع بدائل
-MA_VOICES = ["ar-MA-JamalNeural", "ar-MA-MounaNeural"]
-FALLBACK_VOICES = ["ar-EG-ShakirNeural", "ar-SA-HamedNeural"]
+# --------------------------------------------------------------------------- #
+# Moroccan voices (human-like, natural prosody)
+# --------------------------------------------------------------------------- #
 
-# إعدادات النبرة التفاعلية حسب الانفعال
-EMOTIONS = {
-    "shock":     {"rate": "+24%", "pitch": "+28Hz", "volume": "+35%", "sfx": "boom"},
-    "hype":      {"rate": "+30%", "pitch": "+35Hz", "volume": "+30%", "sfx": "pop"},
-    "ironic":    {"rate": "+6%",  "pitch": "-16Hz", "volume": "+10%", "sfx": "scratch"},
-    "suspense":  {"rate": "-10%", "pitch": "-12Hz", "volume": "+15%", "sfx": "riser"},
-    "punchline": {"rate": "+18%", "pitch": "+22Hz", "volume": "+30%", "sfx": "boom"},
-    "cta":       {"rate": "+15%", "pitch": "+15Hz", "volume": "+20%", "sfx": "whoosh"},
+MA_MALE = "ar-MA-JamalNeural"
+MA_FEMALE = "ar-MA-MounaNeural"
+MA_FALLBACKS = ["ar-DZ-IsmaelNeural", "ar-TN-HediNeural", "ar-EG-ShakirNeural"]
+
+# Mild emotion adjustments (kept subtle so voice stays human, not robotic)
+EMO = {
+    "neutral":   {"rate": 0.0, "pitch": 0.0, "vol": 0.0},
+    "excited":   {"rate": 5.0, "pitch": 2.0, "vol": 6.0},
+    "suspense":  {"rate": -3.0, "pitch": -1.0, "vol": 2.0},
+    "laugh":     {"rate": 4.0, "pitch": 1.5, "vol": 5.0},
+    "sarcastic": {"rate": 0.0, "pitch": -1.0, "vol": 3.0},
 }
 
+# --------------------------------------------------------------------------- #
+# Moroccan Darija adaptation rules
+# --------------------------------------------------------------------------- #
+
+DARIJA_RULES = [
+    (r"\bماذا\b", "أشنو"), (r"\bلماذا\b", "علاش"), (r"\bكيف\b", "كيفاش"),
+    (r"\bأين\b", "فين"), (r"\bمتى\b", "فوقاش"), (r"\bهذا\b", "هاد"),
+    (r"\bهذه\b", "هادي"), (r"\bهؤلاء\b", "هاد الناس"), (r"\bذلك\b", "ديك"),
+    (r"\bالذي\b", "اللي"), (r"\bالتي\b", "اللي"), (r"\bالذين\b", "اللي"),
+    (r"\bالآن\b", "دابا"), (r"\bجدا\b", "بزاف"), (r"\bكثيرا\b", "بزاف"),
+    (r"\bسوف\b", "غادي"), (r"\bليس\b", "ماشي"), (r"\bيوجد\b", "كاين"),
+    (r"\bإنه\b", "راه"), (r"\bإنها\b", "راه"), (r"\bحقا\b", "بصح"),
+    (r"\bحسنا\b", "واخا"), (r"\bطيب\b", "صافي"), (r"\bربما\b", "واقيلا"),
+    (r"\bدائما\b", "ديما"), (r"\bفقط\b", "غير"), (r"\bأيضا\b", "تاني"),
+    (r"\bسيارة\b", "طوموبيل"), (r"\bنقود\b", "دراهم"), (r"\bأموال\b", "دراهم"),
+    (r"\bطعام\b", "ماكلة"), (r"\bعمل\b", "خدمة"), (r"\bصديق\b", "أ صاحبي"),
+    (r"\bرجل\b", "راجل"), (r"\bامرأة\b", "مرا"), (r"\bممتاز\b", "زوين بزاف"),
+    (r"\bلا أصدق\b", "ما كنصدقش"), (r"\bيا إلهي\b", "يا لطيف"),
+    (r"\bيا ربي\b", "يا لطيف"), (r"\bماذا يفعل\b", "أشنو كيدير"),
+    (r"\bما هذا\b", "أشنو هادا"), (r"\bمن هذا\b", "شكون هادا"),
+    (r"\bشكرا\b", "شكرا بزاف"), (r"\bكثير\b", "بزاف"), (r"\bقليل\b", "شوية"),
+    (r"\bسريع\b", "دغيا"), (r"\bبطيء\b", "بشوية"), (r"\bجميل\b", "زوين"),
+    (r"\bكبيره\b", "كبير"), (r"\bصغير\b", "صغير"), (r"\bقوي\b", "قوي"),
+    (r"\bأنا\b", "أنا"), (r"\bأنت\b", "نتا"), (r"\bنحن\b", "حنا"),
+    (r"\bهم\b", "هوما"), (r"\bكان\b", "كان"), (r"\bيكون\b", "كيكون"),
+    (r"\bيفعل\b", "كيدير"), (r"\bيعمل\b", "كيخدم"), (r"\bيذهب\b", "كيمشي"),
+    (r"\bيجيء\b", "كيجي"), (r"\bيرى\b", "كيشوف"), (r"\bيقول\b", "كيڭول"),
+    (r"\bيأكل\b", "كياكل"), (r"\bيشرب\b", "كيشرب"), (r"\bينام\b", "كينعس"),
+    (r"\bيضحك\b", "كيضحك"), (r"\bكثير من\b", "بزاف ديال"),
+    (r"\bالآن\b", "دابا"), (r"\bهنا\b", "هنا"), (r"\bهناك\b", "تما"),
+]
+
+# Scene-reactive Moroccan Darija lines for non-speech clips
+REACTION_LINES = [
+    "شوف شوف شوف! أشنو هادا؟!",
+    "واااع! راه كيدير حاجة خطيرة!",
+    "والله غير مهلول هاد الكائن!",
+    "راه كيبان بحال شي بطل عالمي!",
+    "أ صاحبي شوف هاد الحركة!",
+    "أولالا! عمرنا شفنا هاد الشي!",
+    "هههههههههه والله غير مضحك!",
+    "شوف النظرة اللي كيعطينا!",
+    "واقيلا هادا غادي يدير شي حاجة كبيرة!",
+    "صافي ضحكتيني من القلب!",
+    "منقربوش ليه أحسن أ جماعة!",
+    "شوف السرعة والثقة فالنفس!",
+    "راه مولد بالذكاء الاصطناعي وباين عليه!",
+    "هاد الوحش ماشي كيسامح بسرعة!",
+    "تابعنا باش يوصلك كل شي مضحك!",
+]
+
 HELP_TEXT = (
-    "🤖 بوت الفيديوهات الكوميدية بالدارجة المغربية\n\n"
-    "أرسل /new لتوليد فيديو كوميدي متحرك جديد فورًا.\n"
-    "أو أرسل رابط فيديو وسأحوّله لفيديو كوميدي مغربي بنبرة تفاعلية.\n"
+    "🤖 بوت الدبلجة المغربية الحقيقية\n\n"
+    "أرسل /new لتوليد فيديو مدبلج بالدارجة المغربية فورًا.\n"
+    "أو أرسل رابط فيديو (TikTok/YouTube/Reels) وسأدبلجه بالدارجة.\n"
     "أرسل /ping للتأكد من أن البوت يعمل."
 )
-
-# --------------------------------------------------------------------------- #
-# Moroccan Darija comedic scripts (emotion, text, pause_after_sec)
-# --------------------------------------------------------------------------- #
-
-MA_SCRIPTS = [
-    [
-        ("shock",     "وووواع! شوفو هاد الكائن الله يرحم والديه!", 0.35),
-        ("ironic",    "واش هادا كلب ولا مدير شركة كيبغي يخلص لينا السولدي؟", 0.40),
-        ("hype",      "شوف هاد النظرة أ خويا! كأنو هو اللي خالص الإيجار!", 0.35),
-        ("suspense",  "صراحة لو لقيتو فالزنقة غادي ندوز ليه الطريق...", 0.35),
-        ("punchline", "هاد الوحش ماشي كيسامح بسرعة! تابعنا أ صاحبي!", 0.35),
-    ],
-    [
-        ("shock",     "واش راكم كتشوفو هاد الشي؟ والله غير مهلول!", 0.30),
-        ("hype",      "راه واقف تما بحال شي بطل عالمي!", 0.35),
-        ("ironic",    "أول مرة كنشوف كائن عندو هاد الثقة فالنفس!", 0.40),
-        ("suspense",  "غير شوف العضلات وشنو كيدير دابا...", 0.35),
-        ("punchline", "الحقيقة هادا ماشي حيوان، هادا نيت شخصية كرتونية!", 0.30),
-        ("cta",       "دير لايك وتابعنا باش يوصلك كل شي مضحك!", 0.30),
-    ],
-    [
-        ("suspense",  "تسنى تسنى... شوف أشنو غادي يوقع دابا!", 0.40),
-        ("hype",      "آاااه ها هو دارها! شوف الحركة!", 0.30),
-        ("ironic",    "أصاحبي هادا كيبغي غير يستعرض قدام الكاميرا!", 0.40),
-        ("shock",     "عمرنا شفنا هاد الشي فحياتنا!", 0.35),
-        ("punchline", "الله ياخد العقل! هاد القالب كيضحك بزاف!", 0.35),
-    ],
-    [
-        ("shock",     "شوفو الموظف الجديد داخل للاجتماع!", 0.35),
-        ("ironic",    "داخل بحال شي مدير عام كيبغي يزيد فالرواتب!", 0.40),
-        ("hype",      "شوف الثقة! حتى المدير خاف منو!", 0.35),
-        ("suspense",  "غير وإلا طلب الزيادة غادي يعطيوه ديراكت...", 0.40),
-        ("punchline", "واش نتا شبه لهاد الوحش فاش كتكون فالخدمة؟", 0.35),
-    ],
-    [
-        ("shock",     "يا لطيف! شوف شكون طلع معانا فالطوموبيل!", 0.35),
-        ("hype",      "راه مساند يديه بحال شي باتمان!", 0.35),
-        ("ironic",    "كيبان ليا هو اللي غادي يسوق ماشي حنا!", 0.40),
-        ("suspense",  "غير شوف النظرة اللي كيعطينا دابا...", 0.40),
-        ("punchline", "واخا أ صاحبي، صافي بقى هادا كيحميك فكل طريق!", 0.35),
-    ],
-    [
-        ("shock",     "واع راك كتشوف! هادا مولد بالذكاء الاصطناعي!", 0.30),
-        ("hype",      "شوف العضلات! واقيلا دار لي جيم!", 0.35),
-        ("ironic",    "عندو هيبة أكثر مني ومنك مجموعين!", 0.40),
-        ("suspense",  "دابا شوف الحركة اللي غادي يدير...", 0.35),
-        ("punchline", "والله غير ضحكتيني من القلب! شارك الفيديو!", 0.35),
-    ],
-    [
-        ("hype",      "أولالا! شوف السرعة والحركة!", 0.30),
-        ("shock",     "هادا كيدير أكشن فالنص النهار!", 0.35),
-        ("ironic",    "ولا كأنو تيصور ففيلم هوليوود!", 0.40),
-        ("suspense",  "غير شوف أشنو غادي يدير من بعد...", 0.35),
-        ("punchline", "أنا لو كنت مكانو كون طحت من أول ثانية!", 0.35),
-    ],
-    [
-        ("shock",     "لحظة واحدة بس! أشنو هادا؟!", 0.30),
-        ("hype",      "والله غير عجبني هاد الوحش!", 0.35),
-        ("ironic",    "كيبان ليا راه عارف راسو مشهور دابا!", 0.40),
-        ("suspense",  "شوف العينين مزيان... راه مخطط لشي حاجة!", 0.40),
-        ("punchline", "صافي ضحكتي معايا؟ كتب في التعليقات وشارك!", 0.35),
-    ],
-]
 
 # --------------------------------------------------------------------------- #
 # Utilities
@@ -197,18 +190,11 @@ def load_state() -> dict:
                 data.setdefault("offset", 0)
                 data.setdefault("processed", [])
                 data.setdefault("seen_clips", [])
-                data.setdefault("used_scripts", [])
                 data.setdefault("last_auto_gen", 0)
                 return data
         except Exception as exc:
             log.warning("bad state file: %s", exc)
-    return {
-        "offset": 0,
-        "processed": [],
-        "seen_clips": [],
-        "used_scripts": [],
-        "last_auto_gen": 0,
-    }
+    return {"offset": 0, "processed": [], "seen_clips": [], "last_auto_gen": 0}
 
 
 def save_state(state: dict):
@@ -234,6 +220,41 @@ def probe_duration(path: Path, cwd: Path | None = None) -> float:
         except Exception:
             continue
     return 0.0
+
+
+def has_audio_stream(path: Path) -> bool:
+    out = run(
+        ["ffprobe", "-v", "error", "-select_streams", "a",
+         "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+        timeout=60,
+        check=False,
+    )
+    return "audio" in out.lower()
+
+
+def prepare_yt_cookies(workdir: Path) -> Path | None:
+    if not YT_COOKIE:
+        return None
+    cookie_file = workdir / "cookies.txt"
+    try:
+        if YT_COOKIE.startswith("# Netscape") or "\t" in YT_COOKIE:
+            cookie_file.write_text(YT_COOKIE, encoding="utf-8")
+        else:
+            # Convert raw "k=v; k2=v2" cookie string to Netscape format
+            lines = ["# Netscape HTTP Cookie File"]
+            expiry = str(int(time.time()) + 86400 * 30)
+            for part in YT_COOKIE.split(";"):
+                part = part.strip()
+                if "=" not in part:
+                    continue
+                k, v = part.split("=", 1)
+                for domain in (".youtube.com", ".tiktok.com"):
+                    lines.append(f"{domain}\tTRUE\t/\tFALSE\t{expiry}\t{k.strip()}\t{v.strip()}")
+            cookie_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return cookie_file
+    except Exception as exc:
+        log.warning("cookie preparation failed: %s", exc)
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -329,17 +350,21 @@ def fetch_candidates() -> list[dict]:
     return candidates
 
 
-def download_clip(candidate: dict, dest: Path) -> Path:
+def download_clip(candidate: dict, dest: Path, workdir: Path) -> Path:
     url = candidate["url"]
     if candidate.get("ytdlp"):
         template = str(dest.parent / (dest.stem + ".%(ext)s"))
-        run([
+        cmd = [
             sys.executable, "-m", "yt_dlp",
             "-f", "b[height<=720]/b",
             "--no-playlist", "--no-warnings",
             "-o", template,
-            url,
-        ], timeout=900, check=True)
+        ]
+        cookies = prepare_yt_cookies(workdir)
+        if cookies:
+            cmd += ["--cookies", str(cookies)]
+        cmd.append(url)
+        run(cmd, timeout=900, check=True)
         for p in sorted(dest.parent.glob(dest.stem + ".*")):
             if p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov", ".m4v"):
                 return p
@@ -371,7 +396,7 @@ def pick_and_download_clip(state: dict, workdir: Path) -> tuple[Path, str]:
     for cand in unseen[:12]:
         try:
             log.info("trying clip %s score=%s dur=%s", cand["id"], cand["score"], cand["duration"])
-            path = download_clip(cand, workdir / "input.mp4")
+            path = download_clip(cand, workdir / "input.mp4", workdir)
             dur = probe_duration(path, cwd=workdir)
             if dur < 2:
                 raise RuntimeError("invalid clip duration")
@@ -383,46 +408,42 @@ def pick_and_download_clip(state: dict, workdir: Path) -> tuple[Path, str]:
     raise RuntimeError("فشل تنزيل جميع المقاطع المرشحة.")
 
 
+def download_custom_url(url: str, workdir: Path) -> Path:
+    template = str(workdir / "custom_input.%(ext)s")
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "-f", "bv*[height<=720]+ba/b[height<=720]/b",
+        "--merge-output-format", "mp4",
+        "--no-playlist", "--no-warnings",
+        "--geo-bypass",
+        "-o", template,
+    ]
+    cookies = prepare_yt_cookies(workdir)
+    if cookies:
+        cmd += ["--cookies", str(cookies)]
+    cmd.append(url)
+    run(cmd, timeout=1200, check=True)
+
+    files = sorted(workdir.glob("custom_input.*"))
+    for p in files:
+        if p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov", ".m4v"):
+            return p
+    raise RuntimeError("تعذر استخراج الفيديو من الرابط")
+
+
 # --------------------------------------------------------------------------- #
-# Speech transcription + Moroccan Darija adaptation (optional)
+# Speech transcription + translation/adaptation to Moroccan Darija
 # --------------------------------------------------------------------------- #
 
-DARIJA_MAP = [
-    (r"\bماذا\b", "أشنو"), (r"\bلماذا\b", "علاش"), (r"\bكيف\b", "كيفاش"),
-    (r"\bأين\b", "فين"), (r"\bمتى\b", "فوقاش"), (r"\bهذا\b", "هاد"),
-    (r"\bهذه\b", "هادي"), (r"\bهؤلاء\b", "هاد الناس"), (r"\bالذي\b", "اللي"),
-    (r"\bالتي\b", "اللي"), (r"\bالذين\b", "اللي"), (r"\bالآن\b", "دابا"),
-    (r"\bجدا\b", "بزاف"), (r"\bكثيرا\b", "بزاف"), (r"\bسوف\b", "غادي"),
-    (r"\bليس\b", "ماشي"), (r"\bيوجد\b", "كاين"), (r"\bإنه\b", "راه"),
-    (r"\bإنها\b", "راه"), (r"\bحقا\b", "بصح"), (r"\bحسنا\b", "واخا"),
-    (r"\bطيب\b", "صافي"), (r"\bربما\b", "واقيلا"), (r"\bدائما\b", "ديما"),
-    (r"\bفقط\b", "غير"), (r"\bأيضا\b", "تاني"), (r"\bسيارة\b", "طوموبيل"),
-    (r"\bنقود\b", "دراهم"), (r"\bأموال\b", "دراهم"), (r"\bطعام\b", "ماكلة"),
-    (r"\bعمل\b", "خدمة"), (r"\bصديق\b", "أ صاحبي"), (r"\bرجل\b", "راجل"),
-    (r"\bامرأة\b", "مرا"), (r"\bممتاز\b", "زوين بزاف"), (r"\bلا أصدق\b", "ما كنصدقش"),
-    (r"\bيا إلهي\b", "يا لطيف"), (r"\bيا ربي\b", "يا لطيف"),
-]
-
-
-def msa_to_moroccan(text: str) -> str:
-    out = text.strip()
-    for pat, rep in DARIJA_MAP:
-        out = re.sub(pat, rep, out)
-    # لمسات دارجة طبيعية إذا كان النص قصيرًا/رسميًا
-    if out and not any(w in out for w in ["أشنو", "علاش", "بزاف", "دابا", "صافي", "واخا", "راه"]):
-        out = "شوف أ صاحبي: " + out
-    return out
-
-
-def transcribe_if_speech(video: Path, workdir: Path) -> tuple[str | None, str | None]:
-    """Returns (arabic_moroccan_text or None, detected_lang or None)."""
+def transcribe_segments(video: Path, workdir: Path):
+    """Returns (segments_list, detected_lang). Each segment: dict(start,end,text)."""
     try:
-        wav16k = workdir / "probe16k.wav"
+        wav16k = workdir / "audio16k.wav"
         run([
             "ffmpeg", "-y", "-i", str(video),
             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-            "-t", "30", str(wav16k),
-        ], timeout=180, cwd=workdir)
+            str(wav16k),
+        ], timeout=300, cwd=workdir)
 
         from faster_whisper import WhisperModel
         model = WhisperModel(
@@ -431,70 +452,122 @@ def transcribe_if_speech(video: Path, workdir: Path) -> tuple[str | None, str | 
             compute_type="int8",
             download_root=str(CACHE_DIR / "whisper"),
         )
-        seg_iter, info = model.transcribe(str(wav16k), beam_size=1, vad_filter=True)
-        parts = [(s.text or "").strip() for s in seg_iter]
-        raw = " ".join(p for p in parts if p).strip()
-        lang = (getattr(info, "language", None) or "en").lower()
+        kwargs = dict(beam_size=1, condition_on_previous_text=False, vad_filter=True)
+        try:
+            seg_iter, info = model.transcribe(str(wav16k), **kwargs)
+        except Exception:
+            kwargs.pop("vad_filter")
+            seg_iter, info = model.transcribe(str(wav16k), **kwargs)
 
-        if len(raw.split()) < 3:
-            return None, lang
-
-        if lang != "ar":
-            from deep_translator import GoogleTranslator
-            try:
-                raw = GoogleTranslator(source=lang, target="ar").translate(raw)
-            except Exception as exc:
-                log.warning("translate failed: %s", exc)
-                return None, lang
-
-        darija = msa_to_moroccan(raw)
-        return darija, lang
+        segments = []
+        for s in seg_iter:
+            text = (s.text or "").strip()
+            if text:
+                segments.append({
+                    "start": float(s.start),
+                    "end": float(s.end),
+                    "text": text,
+                })
+        lang = (getattr(info, "language", None) or "").lower()
+        return segments, lang
     except Exception as exc:
-        log.warning("transcription skipped/failed: %s", exc)
-        return None, None
+        log.warning("transcription failed: %s", exc)
+        return [], ""
 
 
-def script_from_transcript(darija_text: str):
-    """Break adapted Darija text into expressive comedic segments."""
-    words = darija_text.split()
-    chunks = []
-    size = max(4, math.ceil(len(words) / 4))
-    for i in range(0, len(words), size):
-        chunks.append(" ".join(words[i:i + size]))
+def translate_to_arabic(text: str, src_lang: str) -> str:
+    if not text or src_lang == "ar":
+        return text
+    try:
+        from deep_translator import GoogleTranslator, MyMemoryTranslator
+        lang_map = {"zh": "zh-CN", "iw": "he", "jw": "jv"}
+        src = lang_map.get(src_lang, src_lang)
+        try:
+            return GoogleTranslator(source=src, target="ar").translate(text)
+        except Exception:
+            return MyMemoryTranslator(source=src, target="ar").translate(text)
+    except Exception as exc:
+        log.warning("translation failed: %s", exc)
+        return text
 
-    emotions = ["shock", "ironic", "suspense", "punchline"]
-    result = [("shock", "شوفو هاد الفيديو أ جماعة! أشنو هادا؟!", 0.30)]
-    for idx, ch in enumerate(chunks[:4]):
-        emo = emotions[min(idx, len(emotions) - 1)]
-        result.append((emo, ch + "!", 0.30))
-    result.append(("cta", "واش ضحكتي؟ شارك الفيديو وتابعنا أ صاحبو!", 0.30))
-    return result
+
+def adapt_to_moroccan_darija(text: str) -> str:
+    out = (text or "").strip()
+    if not out:
+        return out
+    for pat, rep in DARIJA_RULES:
+        out = re.sub(pat, rep, out)
+    # Remove excessive punctuation/quotes
+    out = re.sub(r"[\"«»“”]", "", out).strip()
+    if not out:
+        return out
+    # Add natural Moroccan conversational touches if missing
+    moroccan_markers = ("واش", "أشنو", "علاش", "كيفاش", "دابا", "بزاف", "غادي",
+                        "راه", "ماشي", "واخا", "صافي", "واقيلا", "شوف", "أ صاحبي")
+    if not any(m in out for m in moroccan_markers):
+        if out.endswith("؟") or out.endswith("?"):
+            out = "واش " + out
+        else:
+            out = "شوف أ صاحبي، " + out
+    return out
 
 
 # --------------------------------------------------------------------------- #
-# Voiceover + SFX + ASS subtitles
+# Human-like TTS
 # --------------------------------------------------------------------------- #
 
-async def _edge_save(text: str, voice: str, out_path: Path, rate: str, pitch: str, volume: str):
+async def _edge_save(text: str, voice: str, out_mp3: Path,
+                     rate: str, pitch: str, volume: str):
     import edge_tts
-    communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, volume=volume)
-    await communicate.save(str(out_path))
+    comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, volume=volume)
+    audio = bytearray()
+    async for chunk in comm.stream():
+        if chunk["type"] == "audio":
+            audio.extend(chunk["data"])
+    out_mp3.write_bytes(audio)
 
 
-def synth_line_expressive(text: str, out_mp3: Path, emo: dict) -> bool:
-    candidates = MA_VOICES + FALLBACK_VOICES
-    for voice in candidates:
+def infer_emotion(text: str) -> str:
+    t = text.strip()
+    if any(k in t for k in ("ههه", "هاها")):
+        return "laugh"
+    if any(k in t for k in ("واا", "أوو", "أولالا", "يا لطيف", "واع")) or t.count("!") >= 2:
+        return "excited"
+    if "..." in t:
+        return "suspense"
+    if any(k in t for k in ("واش", "شكون", "علاش")) or "؟" in t:
+        return "sarcastic"
+    return "neutral"
+
+
+def synth_tts(text: str, out_mp3: Path, voice_hint: int = 0) -> bool:
+    emo_name = infer_emotion(text)
+    emo = EMO.get(emo_name, EMO["neutral"])
+
+    base_rate = 1.0 + emo["rate"] / 100.0
+    base_pitch = emo["pitch"]
+    base_vol = emo["vol"]
+
+    primary = MA_MALE if voice_hint % 2 == 0 else MA_FEMALE
+    voices = [primary, MA_FEMALE if primary == MA_MALE else MA_MALE] + MA_FALLBACKS
+
+    rate_s = f"{base_rate * 100 - 100:+.0f}%"
+    pitch_s = f"{base_pitch:+.0f}Hz"
+    vol_s = f"{base_vol:+.0f}%"
+
+    tried = set()
+    for v in voices:
+        if v in tried:
+            continue
+        tried.add(v)
         for attempt in range(2):
             try:
-                asyncio.run(_edge_save(
-                    text, voice, out_mp3,
-                    rate=emo["rate"], pitch=emo["pitch"], volume=emo["volume"],
-                ))
+                asyncio.run(_edge_save(text, v, out_mp3, rate_s, pitch_s, vol_s))
                 if out_mp3.exists() and out_mp3.stat().st_size > 1000:
                     return True
             except Exception as exc:
-                log.warning("edge-tts %s attempt %d failed: %s", voice, attempt + 1, exc)
-                time.sleep(1.5 + attempt * 2)
+                log.warning("edge-tts %s attempt %d failed: %s", v, attempt + 1, exc)
+                time.sleep(1.0 + attempt)
 
     try:
         from gtts import gTTS
@@ -505,104 +578,71 @@ def synth_line_expressive(text: str, out_mp3: Path, emo: dict) -> bool:
         return False
 
 
-def _fmt_ts(seconds: float) -> str:
-    cs = int(round(max(seconds, 0) * 100))
-    h, cs = divmod(cs, 360000)
-    m, cs = divmod(cs, 6000)
-    s, cs = divmod(cs, 100)
-    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+def wav_to_pcm(path: Path) -> array:
+    with wave.open(str(path), "rb") as wf:
+        return array("h", wf.readframes(wf.getnframes()))
 
 
-def write_ass(lines: list[tuple[float, float, str, str]], path: Path):
-    header = """[Script Info]
-ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
-WrapStyle: 0
-ScaledBorderAndShadow: yes
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Noto Sans Arabic,68,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,2,50,50,240,1
-Style: Shock,Noto Sans Arabic,74,&H00FFFFFF,&H000000FF,&H0000D7FF,&H80000000,-1,0,0,0,100,100,0,0,1,7,2,2,50,50,240,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-    ev = []
-    for start, end, style, text in lines:
-        safe = text.replace("\n", "\\N").strip()
-        anim = r"{\fad(80,80)\fscx108\fscy108\t(0,90,\fscx100\fscy100)}"
-        ev.append(f"Dialogue: 0,{_fmt_ts(start)},{_fmt_ts(end)},{style},,0,0,0,,{anim}{safe}")
-    path.write_text(header + "\n".join(ev) + "\n", encoding="utf-8")
+def trim_silence_pcm(pcm: array, threshold: int = 260) -> array:
+    if not pcm:
+        return pcm
+    start = 0
+    end = len(pcm)
+    while start < end and abs(pcm[start]) < threshold:
+        start += 1
+    while end > start and abs(pcm[end - 1]) < threshold:
+        end -= 1
+    start = max(0, start - 300)
+    end = min(len(pcm), end + 600)
+    return pcm[start:end]
 
 
-def synth_sfx(kind: str, path: Path, sr: int = 44100) -> Path:
-    """Pure-Python comedic SFX generator."""
-    if kind == "boom":
-        dur = 0.55
-        n = int(dur * sr)
-        frames = bytearray()
-        for i in range(n):
-            t = i / sr
-            freq = 115 * math.exp(-t * 4.0) + 36
-            env = math.exp(-t * 6.5)
-            val = int(32767 * 0.75 * env * math.sin(2 * math.pi * freq * t))
-            frames += struct.pack("<h", max(-32768, min(32767, val)))
-    elif kind == "pop":
-        dur = 0.14
-        n = int(dur * sr)
-        frames = bytearray()
-        for i in range(n):
-            t = i / sr
-            freq = 420 + 700 * (t / dur)
-            env = math.exp(-t * 24)
-            val = int(32767 * 0.55 * env * math.sin(2 * math.pi * freq * t))
-            frames += struct.pack("<h", max(-32768, min(32767, val)))
-    elif kind == "scratch":
-        dur = 0.20
-        n = int(dur * sr)
-        frames = bytearray()
-        prev = 0.0
-        for i in range(n):
-            t = i / sr
-            noise = random.uniform(-1, 1)
-            # simple low-pass + buzz
-            prev = 0.7 * prev + 0.3 * noise
-            env = math.exp(-t * 9)
-            val = int(32767 * 0.45 * env * prev)
-            frames += struct.pack("<h", max(-32768, min(32767, val)))
-    elif kind == "riser":
-        dur = 0.40
-        n = int(dur * sr)
-        frames = bytearray()
-        for i in range(n):
-            t = i / sr
-            freq = 200 + 700 * (t / dur) ** 1.4
-            env = (t / dur) * 0.65
-            val = int(32767 * env * math.sin(2 * math.pi * freq * t))
-            frames += struct.pack("<h", max(-32768, min(32767, val)))
-    else:  # whoosh / boing
-        dur = 0.34
-        n = int(dur * sr)
-        frames = bytearray()
-        for i in range(n):
-            t = i / sr
-            env = math.sin(math.pi * min(t / dur, 1.0)) ** 2
-            freq = 220 + 160 * math.sin(2 * math.pi * 8 * t)
-            val = int(32767 * 0.38 * env * math.sin(2 * math.pi * freq * t))
-            frames += struct.pack("<h", max(-32768, min(32767, val)))
+# --------------------------------------------------------------------------- #
+# Fit TTS audio to exact target window (sync!)
+# --------------------------------------------------------------------------- #
 
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(frames)
-    return path
+def fit_audio_to_window(src_wav: Path, dst_wav: Path, target_dur: float, cwd: Path):
+    """
+    Adjust src_wav duration to target_dur naturally:
+    - If too long: speed up via atempo (up to 1.35x), then trim gently if needed.
+    - If too short: keep natural speed, pad silence at the end.
+    """
+    src_dur = probe_duration(src_wav, cwd=cwd)
+    if src_dur <= 0.05:
+        # silent fallback
+        run([
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+            "-t", f"{max(target_dur, 0.1):.3f}",
+            "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "1", str(dst_wav),
+        ], timeout=120, cwd=cwd)
+        return
+
+    tempo = 1.0
+    if src_dur > target_dur * 1.03:
+        tempo = min(src_dur / target_dur, 1.35)
+
+    filters = []
+    if abs(tempo - 1.0) > 0.01:
+        filters.append(f"atempo={tempo:.4f}")
+    filters.append("apad")
+    filters.append(f"atrim=0:{target_dur:.3f}")
+    if target_dur > 0.15:
+        filters.append("afade=t=in:st=0:d=0.01")
+        filters.append(f"afade=t=out:st={max(0.0, target_dur - 0.04):.3f}:d=0.04")
+
+    run([
+        "ffmpeg", "-y", "-i", str(src_wav),
+        "-af", ",".join(filters),
+        "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le",
+        str(dst_wav),
+    ], timeout=180, cwd=cwd)
 
 
-def detect_scene_cuts(video: Path, max_dur: float = 30.0) -> list[float]:
-    """Detect action/scene peaks to trigger interactive reactions."""
+# --------------------------------------------------------------------------- #
+# Scene cut detection
+# --------------------------------------------------------------------------- #
+
+def detect_scene_cuts(video: Path, max_dur: float = 60.0) -> list[float]:
     out = run([
         "ffmpeg", "-i", str(video), "-t", f"{max_dur}",
         "-vf", "select='gt(scene,0.28)',showinfo",
@@ -612,140 +652,247 @@ def detect_scene_cuts(video: Path, max_dur: float = 30.0) -> list[float]:
     for m in re.finditer(r"pts_time:([0-9.]+)", out):
         try:
             ts = float(m.group(1))
-            if ts > 0.5:
+            if ts > 0.4:
                 cuts.append(ts)
         except Exception:
             pass
-    # keep up to 4 evenly spread unique cuts
     uniq = []
     for c in cuts:
-        if not uniq or c - uniq[-1] > 1.2:
+        if not uniq or c - uniq[-1] > 1.0:
             uniq.append(c)
-    return uniq[:4]
+    return uniq
 
 
-def build_voiceover_and_subs(script: list[tuple[str, str, float]], workdir: Path,
-                             scene_cuts: list[float]):
-    """Returns (voiceover_wav, subs_ass, total_duration)."""
+# --------------------------------------------------------------------------- #
+# Build synchronized dubbed audio (speech mode vs reaction mode)
+# --------------------------------------------------------------------------- #
+
+def build_dub_audio(video: Path, clip_dur: float, segments: list[dict],
+                    workdir: Path) -> tuple[Path, float]:
+    """
+    Returns (dub_voice_wav, total_dur).
+    - If original speech segments exist: dub each segment in its exact window.
+    - Otherwise: build short scene-timed Moroccan reaction lines fitting clip_dur.
+    """
     sr = 44100
-    master_pcm = bytearray()
-    sub_entries: list[tuple[float, float, str, str]] = []
-    cursor_frames = 0
+    timed_clips: list[tuple[float, Path]] = []
 
-    # Pre-generate SFX files
-    sfx_cache = {}
-    for kind in {"boom", "pop", "scratch", "riser", "whoosh"}:
-        sfx_cache[kind] = synth_sfx(kind, workdir / f"sfx_{kind}.wav", sr)
+    if segments:
+        log.info("Speech mode: dubbing %d original segments with exact timestamps", len(segments))
+        for idx, seg in enumerate(segments[:30]):
+            start = max(0.0, seg["start"])
+            end = min(clip_dur, seg["end"])
+            window = end - start
+            if window < 0.35:
+                continue
 
-    # Track where to put SFX (in frames)
-    sfx_events: list[tuple[int, str, float]] = []
+            raw_text = seg["text"]
+            # Adapt/translate to Darija
+            if seg.get("lang") and seg["lang"] != "ar":
+                raw_text = translate_to_arabic(raw_text, seg["lang"])
+            darija = adapt_to_moroccan_darija(raw_text)
+            if not darija:
+                continue
 
-    for idx, item in enumerate(script):
-        emo_name, line, pause_after = item
-        emo = EMOTIONS.get(emo_name, EMOTIONS["shock"])
+            mp3 = workdir / f"seg_{idx:02d}.mp3"
+            raw_wav = workdir / f"seg_{idx:02d}_raw.wav"
+            fit_wav = workdir / f"seg_{idx:02d}_fit.wav"
 
-        mp3 = workdir / f"tts_{idx:02d}.mp3"
-        wav = workdir / f"tts_{idx:02d}.wav"
+            if not synth_tts(darija, mp3, voice_hint=idx):
+                continue
 
-        if not synth_line_expressive(line, mp3, emo):
-            dur_frames = int(1.1 * sr)
-            master_pcm += b"\x00\x00" * dur_frames
-            cursor_frames += dur_frames + int(pause_after * sr)
-            continue
+            run([
+                "ffmpeg", "-y", "-i", str(mp3),
+                "-ar", str(sr), "-ac", "1", "-c:a", "pcm_s16le",
+                str(raw_wav),
+            ], timeout=120, cwd=workdir, check=False)
 
+            # Trim leading/trailing silence before fitting
+            pcm = trim_silence_pcm(wav_to_pcm(raw_wav))
+            if len(pcm) > 400:
+                with wave.open(str(raw_wav), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(pcm.tobytes())
+
+            fit_audio_to_window(raw_wav, fit_wav, window, workdir)
+            timed_clips.append((start, fit_wav))
+
+        total_dur = clip_dur
+
+    else:
+        log.info("Reaction mode: no speech detected -> generating scene-timed Moroccan dub")
+        cuts = detect_scene_cuts(video, max_dur=clip_dur)
+        log.info("scene cuts: %s", cuts)
+
+        # Choose number of lines based on clip duration (~1 line per 3-4.5s)
+        if clip_dur <= 7:
+            n_lines = 2
+        elif clip_dur <= 14:
+            n_lines = 3
+        elif clip_dur <= 24:
+            n_lines = 4
+        elif clip_dur <= 36:
+            n_lines = 5
+        else:
+            n_lines = 6
+
+        # Space lines across duration
+        if cuts:
+            anchors = [0.25]
+            for c in cuts:
+                if 0.6 < c < clip_dur - 0.8:
+                    anchors.append(c)
+            # Fill up to n_lines evenly if not enough cuts
+            step = clip_dur / (n_lines + 0.5)
+            while len(anchors) < n_lines:
+                anchors.append(min(clip_dur - 1.0, anchors[-1] + step))
+            anchors = sorted(anchors)[:n_lines]
+        else:
+            slot = clip_dur / n_lines
+            anchors = [i * slot + 0.2 for i in range(n_lines)]
+
+        # Choose lines short enough to fit slots naturally
+        shuffled = REACTION_LINES[:]
+        random.shuffle(shuffled)
+        chosen = shuffled[:n_lines]
+
+        for idx, (start_t, line) in enumerate(zip(anchors, chosen)):
+            next_start = anchors[idx + 1] if idx + 1 < len(anchors) else clip_dur
+            window = max(0.7, min(next_start - start_t - 0.08, 4.2))
+
+            mp3 = workdir / f"react_{idx:02d}.mp3"
+            raw_wav = workdir / f"react_{idx:02d}_raw.wav"
+            fit_wav = workdir / f"react_{idx:02d}_fit.wav"
+
+            if not synth_tts(line, mp3, voice_hint=idx):
+                continue
+
+            run([
+                "ffmpeg", "-y", "-i", str(mp3),
+                "-ar", str(sr), "-ac", "1", "-c:a", "pcm_s16le",
+                str(raw_wav),
+            ], timeout=120, cwd=workdir, check=False)
+
+            pcm = trim_silence_pcm(wav_to_pcm(raw_wav))
+            if len(pcm) > 400:
+                with wave.open(str(raw_wav), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(pcm.tobytes())
+
+            # Fit to its natural spoken length if <= window, or compress gently to window
+            spoken_dur = probe_duration(raw_wav, cwd=workdir)
+            if spoken_dur <= window:
+                # Keep natural speed; pad to window only slightly or leave natural
+                fit_audio_to_window(raw_wav, fit_wav, spoken_dur + 0.05, workdir)
+            else:
+                fit_audio_to_window(raw_wav, fit_wav, window, workdir)
+
+            timed_clips.append((start_t, fit_wav))
+
+        total_dur = clip_dur
+
+    # Mix all timed clips into a single continuous WAV of length clip_dur
+    if not timed_clips:
+        silent = workdir / "dub_silent.wav"
         run([
-            "ffmpeg", "-y", "-i", str(mp3),
-            "-ar", str(sr), "-ac", "1", "-c:a", "pcm_s16le",
-            str(wav),
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+            "-t", f"{clip_dur:.3f}",
+            "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "1", str(silent),
         ], timeout=120, cwd=workdir)
+        return silent, clip_dur
 
-        with wave.open(str(wav), "rb") as wf:
-            frames = wf.readframes(wf.getnframes())
-            n_frames = wf.getnframes()
+    inputs = []
+    filters = []
+    mix_labels = []
+    for i, (start, path) in enumerate(timed_clips):
+        inputs.append(str(path))
+        delay_ms = int(max(0, start) * 1000)
+        filters.append(f"[{i}:a]adelay={delay_ms}:all=1[v{i}]")
+        mix_labels.append(f"[v{i}]")
 
-        dur = n_frames / sr
-        start_s = cursor_frames / sr
-        end_s = start_s + dur + 0.12
-        style = "Shock" if emo_name in ("shock", "hype", "punchline") else "Default"
-        sub_entries.append((start_s, end_s, style, line))
+    mix_chain = "".join(mix_labels) + f"amix=inputs={len(mix_labels)}:duration=longest:normalize=0"
+    filters.append(f"{mix_chain},apad,atrim=0:{clip_dur:.3f}[outv]")
 
-        # Place SFX at start of line (slightly before voice)
-        sfx_kind = emo["sfx"]
-        if sfx_kind:
-            sfx_events.append((max(0, cursor_frames - int(0.04 * sr)), sfx_kind, 0.28))
-
-        master_pcm += frames
-        pause_frames = int(pause_after * sr)
-        master_pcm += b"\x00\x00" * pause_frames
-        cursor_frames += n_frames + pause_frames
-
-    # Tail
-    tail_frames = int(0.45 * sr)
-    master_pcm += b"\x00\x00" * tail_frames
-    cursor_frames += tail_frames
-
-    # Mix scene-cut extra SFX (interactive with video motion)
-    total_frames = len(master_pcm) // 2
-    for cut in scene_cuts:
-        frame_pos = int(cut * sr)
-        if 0 < frame_pos < total_frames - sr // 2:
-            sfx_events.append((frame_pos, random.choice(["whoosh", "pop", "scratch"]), 0.22))
-
-    # Mix PCM
-    pcm = list(struct.unpack(f"<{total_frames}h", master_pcm))
-    for frame_pos, kind, gain in sfx_events:
-        with wave.open(str(sfx_cache[kind]), "rb") as wf:
-            samples = struct.unpack(f"<{wf.getnframes()}h", wf.readframes(wf.getnframes()))
-        for i, s in enumerate(samples):
-            pos = frame_pos + i
-            if pos >= total_frames:
-                break
-            mixed = int(pcm[pos] + s * gain)
-            pcm[pos] = max(-32768, min(32767, mixed))
-
-    master_pcm = struct.pack(f"<{total_frames}h", *pcm)
-    voice_wav = workdir / "voiceover.wav"
-    with wave.open(str(voice_wav), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(master_pcm)
-
-    subs_path = workdir / "subs.ass"
-    write_ass(sub_entries, subs_path)
-    total_dur = total_frames / sr
-    return voice_wav, subs_path, total_dur
+    dub_wav = workdir / "dub_voice.wav"
+    cmd = ["ffmpeg", "-y"]
+    for p in inputs:
+        cmd += ["-i", p]
+    cmd += [
+        "-filter_complex", ";".join(filters),
+        "-map", "[outv]",
+        "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le",
+        str(dub_wav),
+    ]
+    run(cmd, timeout=600, cwd=workdir)
+    return dub_wav, clip_dur
 
 
 # --------------------------------------------------------------------------- #
-# FFmpeg vertical motion render
+# Final render: vertical moving video + dub + original music/tone bed
 # --------------------------------------------------------------------------- #
 
-def render_vertical_video(input_video: Path, voice_wav: Path, subs_ass: Path,
-                          total_dur: float, workdir: Path) -> Path:
+def render_final_video(input_video: Path, dub_wav: Path, total_dur: float,
+                       workdir: Path) -> Path:
     out = workdir / "output.mp4"
-    filter_complex = (
+    has_orig_audio = has_audio_stream(input_video)
+
+    # Video filter: vertical 9:16 with blurred moving background + moving foreground (NO text!)
+    video_fc = (
         "[0:v]split=2[bgsrc][fgsrc];"
         "[bgsrc]scale=1080:1920:force_original_aspect_ratio=increase,"
-        "crop=1080:1920,boxblur=20:5,eq=brightness=-0.18[bg];"
+        "crop=1080:1920,boxblur=20:5,eq=brightness=-0.16[bg];"
         "[fgsrc]scale=1020:-2:force_original_aspect_ratio=decrease[fg];"
-        "[bg][fg]overlay=(W-w)/2:(H-h)/2-80[v1];"
-        "[v1]ass=subs.ass[vout]"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2-60[vout]"
     )
 
-    run([
+    cmd = [
         "ffmpeg", "-y",
-        "-stream_loop", "-1", "-i", "input.mp4",
-        "-i", "voiceover.wav",
-        "-filter_complex", filter_complex,
-        "-map", "[vout]",
-        "-map", "1:a:0",
+        "-stream_loop", "-1", "-i", str(input_video),
+        "-i", str(dub_wav),
+    ]
+
+    if has_orig_audio:
+        # Keep original video's music/tone/SFX as a soft ducked bed under the dub
+        cmd += ["-i", str(input_video)]
+        audio_fc = (
+            "[2:a]volume=0.16,highpass=f=90,lowpass=f=9000[origbed];"
+            "[1:a]volume=1.0[dub];"
+            "[dub][origbed]amix=inputs=2:duration=longest:normalize=0,"
+            "highpass=f=65,"
+            "equalizer=f=240:t=q:w=1.0:g=1.2,"
+            "acompressor=threshold=-18dB:ratio=2.5:attack=15:release=150:makeup=2,"
+            "loudnorm=I=-14:TP=-1.5:LRA=11[outa]"
+        )
+        cmd += [
+            "-filter_complex", f"{video_fc};{audio_fc}",
+            "-map", "[vout]",
+            "-map", "[outa]",
+        ]
+    else:
+        audio_fc = (
+            "[1:a]highpass=f=65,"
+            "equalizer=f=240:t=q:w=1.0:g=1.2,"
+            "acompressor=threshold=-18dB:ratio=2.5:attack=15:release=150:makeup=2,"
+            "loudnorm=I=-14:TP=-1.5:LRA=11[outa]"
+        )
+        cmd += [
+            "-filter_complex", f"{video_fc};{audio_fc}",
+            "-map", "[vout]",
+            "-map", "[outa]",
+        ]
+
+    cmd += [
         "-t", f"{total_dur:.3f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         "-movflags", "+faststart",
         str(out),
-    ], timeout=1800, cwd=workdir)
+    ]
+    run(cmd, timeout=1800, cwd=workdir)
 
     if not out.exists() or out.stat().st_size < 10_000:
         raise RuntimeError("فشل إنتاج الفيديو النهائي")
@@ -786,14 +933,14 @@ def send_video(chat_id: str, path: Path, caption: str):
 
 
 # --------------------------------------------------------------------------- #
-# Generation job
+# Main generation job
 # --------------------------------------------------------------------------- #
 
-def generate_funny_video(state: dict, target_chat: str,
-                         custom_url: str | None = None, is_auto: bool = False):
-    workdir = Path(tempfile.mkdtemp(prefix="funny_", dir=str(CACHE_DIR)))
+def generate_dubbed_video(state: dict, target_chat: str,
+                          custom_url: str | None = None, is_auto: bool = False):
+    workdir = Path(tempfile.mkdtemp(prefix="dub_", dir=str(CACHE_DIR)))
     try:
-        send_message(target_chat, "🎬 جارٍ تجهيز فيديو كوميدي متحرك بالدارجة المغربية...")
+        send_message(target_chat, "🎬 جارٍ تجهيز الدبلجة المغربية...")
 
         clip_path = None
         clip_id = None
@@ -801,85 +948,70 @@ def generate_funny_video(state: dict, target_chat: str,
         if custom_url:
             log.info("downloading custom url: %s", custom_url)
             try:
-                template = str(workdir / "input.%(ext)s")
-                run([
-                    sys.executable, "-m", "yt_dlp",
-                    "-f", "b[height<=720]/b",
-                    "--no-playlist", "--no-warnings",
-                    "-o", template,
-                    custom_url,
-                ], timeout=900)
-                candidates = sorted(workdir.glob("input.*"))
-                if not candidates:
-                    raise RuntimeError("no output file")
-                clip_path = candidates[0]
+                clip_path = download_custom_url(custom_url, workdir)
                 clip_id = f"url_{int(time.time())}"
             except Exception as exc:
                 log.warning("custom url failed: %s", exc)
                 send_message(
                     target_chat,
-                    "⚠️ تعذر تنزيل الرابط (TikTok قد يحظر خوادم GitHub)، سأستخدم مقطعًا كوميديًا تلقائيًا بدلًا منه.",
+                    "⚠️ تعذر تنزيل الرابط مباشرة، سأستخدم مقطعًا تلقائيًا بدلًا منه.",
                 )
 
         if clip_path is None:
             clip_path, clip_id = pick_and_download_clip(state, workdir)
 
-        # Normalize input to input.mp4 for ffmpeg filters
         normalized = workdir / "input.mp4"
         if clip_path.resolve() != normalized.resolve():
             run([
                 "ffmpeg", "-y", "-i", str(clip_path),
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                 "-c:a", "aac", "-b:a", "128k", str(normalized),
-            ], timeout=600, cwd=workdir)
-            clip_path = normalized
+            ], timeout=600, cwd=workdir, check=False)
+            if normalized.exists():
+                clip_path = normalized
 
-        # 1) Detect scene cuts for reactive SFX
-        scene_cuts = detect_scene_cuts(clip_path, max_dur=30.0)
-        log.info("detected scene cuts: %s", scene_cuts)
+        clip_dur = probe_duration(clip_path, cwd=workdir)
+        if clip_dur < 1.5:
+            raise RuntimeError("مدة الفيديو قصيرة جدًا.")
 
-        # 2) Try speech transcription -> Moroccan Darija; otherwise native Moroccan script
-        script = None
-        darija_text, orig_lang = transcribe_if_speech(clip_path, workdir)
-        if darija_text:
-            log.info("speech detected (%s) -> adapted Darija: %s", orig_lang, darija_text[:120])
-            script = script_from_transcript(darija_text)
-        else:
-            log.info("no human speech detected -> using native Moroccan comedic script")
-            used = set(state.get("used_scripts") or [])
-            avail = [i for i in range(len(MA_SCRIPTS)) if i not in used]
-            if not avail:
-                used.clear()
-                avail = list(range(len(MA_SCRIPTS)))
-            idx = random.choice(avail)
-            used.add(idx)
-            state["used_scripts"] = sorted(used)[-100:]
-            script = MA_SCRIPTS[idx]
+        # Limit to reasonable length
+        if clip_dur > 90:
+            clip_dur = 90.0
+            trimmed = workdir / "trimmed.mp4"
+            run(["ffmpeg", "-y", "-i", str(clip_path), "-t", "90", "-c", "copy", str(trimmed)],
+                timeout=300, cwd=workdir, check=False)
+            if trimmed.exists():
+                clip_path = trimmed
 
-        state["seen_clips"] = (list(state.get("seen_clips") or []) + [clip_id])[-200:]
+        # Transcribe original speech (if any)
+        segments, src_lang = transcribe_segments(clip_path, workdir)
+        for seg in segments:
+            seg["lang"] = src_lang
+        log.info("detected %d speech segments (lang=%s)", len(segments), src_lang)
 
-        # 3) Build expressive voiceover + SFX + ASS
-        voice_wav, subs_ass, total_dur = build_voiceover_and_subs(script, workdir, scene_cuts)
+        # Build synchronized dub audio
+        dub_wav, total_dur = build_dub_audio(clip_path, clip_dur, segments, workdir)
 
-        # 4) Render vertical motion video
-        out = render_vertical_video(clip_path, voice_wav, subs_ass, total_dur, workdir)
+        # Final video with original tone/music bed + dub, NO text on screen
+        out = render_final_video(clip_path, dub_wav, total_dur, workdir)
         out = shrink_if_needed(out, workdir)
 
         if out.stat().st_size > TG_MAX_UPLOAD:
             raise RuntimeError("حجم الفيديو النهائي يتجاوز 50MB.")
 
-        caption = "😂 كوميديا مغربية بالدارجة | أرسل /new لفيديو جديد"
-        send_video(target_chat, out, caption)
-        send_message(target_chat, "✅ تم إرسال الفيديو بنجاح!")
-
+        state["seen_clips"] = (list(state.get("seen_clips") or []) + [clip_id])[-200:]
         if is_auto:
             state["last_auto_gen"] = int(time.time())
         save_state(state)
 
+        caption = "🎙️ دبلجة مغربية بالدارجة | أرسل /new لفيديو جديد"
+        send_video(target_chat, out, caption)
+        send_message(target_chat, "✅ تم إرسال الفيديو المدبلج بنجاح!")
+
     except Exception as exc:
         log.exception("generation failed")
         if not is_auto:
-            send_message(target_chat, f"❌ فشل توليد الفيديو:\n{exc}")
+            send_message(target_chat, f"❌ فشل إنتاج الدبلجة:\n{exc}")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -895,10 +1027,10 @@ def get_updates(offset: int):
     return tg("getUpdates", http_timeout=30, **params) or []
 
 
-def handle_update(update: dict, state: dict) -> bool:
+def handle_update(update: dict, state: dict):
     msg = update.get("message") or update.get("edited_message")
     if not msg:
-        return False
+        return None
 
     chat = msg.get("chat") or {}
     chat_id = str(chat.get("id"))
@@ -910,26 +1042,24 @@ def handle_update(update: dict, state: dict) -> bool:
 
     if chat_id != str(CHAT_ID) and chat_type != "private":
         log.info("ignoring unauthorised chat %s", chat_id)
-        return False
+        return None
 
     if text.startswith("/ping"):
         send_message(chat_id, "pong ✅ البوت يعمل")
-        return False
+        return None
 
     if text.startswith("/start") or text.startswith("/help"):
         send_message(chat_id, HELP_TEXT)
-        return False
+        return None
 
     if text.startswith("/new"):
-        generate_funny_video(state, chat_id)
-        return True
+        return {"chat_id": chat_id, "custom_url": None}
 
     url_match = re.search(r"https?://\S+", text)
     if url_match:
-        generate_funny_video(state, chat_id, custom_url=url_match.group(0))
-        return True
+        return {"chat_id": chat_id, "custom_url": url_match.group(0)}
 
-    return False
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -948,7 +1078,7 @@ def main():
     processed = set(state.get("processed") or [])
     log.info("state loaded: offset=%s seen_clips=%d", offset, len(state.get("seen_clips") or []))
 
-    triggered_in_run = False
+    pending_jobs = []
     try:
         updates = get_updates(offset)
     except Exception as exc:
@@ -959,8 +1089,9 @@ def main():
         uid = int(upd.get("update_id", 0))
         if uid not in processed:
             try:
-                if handle_update(upd, state):
-                    triggered_in_run = True
+                job = handle_update(upd, state)
+                if job:
+                    pending_jobs.append(job)
             except Exception:
                 log.exception("error handling update %s", uid)
             processed.add(uid)
@@ -970,10 +1101,22 @@ def main():
         state["processed"] = sorted(processed)[-200:]
         save_state(state)
 
-    if AUTO_GENERATE and not triggered_in_run:
+    if pending_jobs:
+        for job in pending_jobs[:2]:
+            generate_dubbed_video(
+                state,
+                job["chat_id"],
+                custom_url=job.get("custom_url"),
+                is_auto=False,
+            )
+        if len(pending_jobs) > 2:
+            send_message(CHAT_ID, "⚠️ وصلت عدة طلبات؛ أنجزت أول طلبين.")
+        return
+
+    if AUTO_GENERATE:
         last = int(state.get("last_auto_gen") or 0)
         if time.time() - last >= AUTO_INTERVAL_HOURS * 3600:
-            generate_funny_video(state, CHAT_ID, is_auto=True)
+            generate_dubbed_video(state, CHAT_ID, is_auto=True)
 
     log.info("run finished.")
 
