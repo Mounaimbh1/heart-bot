@@ -2,21 +2,20 @@ name: telegram-dub-bot
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
-  workflow_dispatch:
+    - cron: "0 */6 * * *"      # فيديو جديد كل 6 ساعات (4 يوميًا)
+  workflow_dispatch:            # تشغيل يدوي فوري
 
-# يمنع تشغيل نسختين معًا (لا يُلغي الجارية)
 concurrency:
   group: telegram-dub-bot
   cancel-in-progress: false
 
 permissions:
-  contents: write   # لازم لحفظ offset في المستودع
+  contents: write
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 120
 
     steps:
       - name: Checkout
@@ -28,33 +27,29 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - name: Install FFmpeg
+      - name: Install FFmpeg + Arabic fonts
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-noto-color-emoji
 
       - name: Install Python deps
         run: pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Cache Whisper model + work dir
+      - name: Cache work dir
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cache/dubbot
-            ~/.cache/huggingface
-          key: models-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
-          restore-keys: models-${{ runner.os }}-
+          path: ~/.cache/dubbot
+          key: dubbot-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: dubbot-${{ runner.os }}-
 
       - name: Run bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TARGET_LANG: ar
-          WHISPER_MODEL: small
-          MAX_DURATION: "600"
+          AUTO_GENERATE: "1"
         run: python bot.py
 
-      - name: Commit state (offset)
+      - name: Commit state
         if: always()
         run: |
           git config user.name  "github-actions[bot]"
