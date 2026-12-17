@@ -27,15 +27,15 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - name: Install FFmpeg + Arabic fonts
+      - name: Install FFmpeg
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-noto-color-emoji
+          sudo apt-get install -y -qq ffmpeg
 
       - name: Install Python deps
         run: pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Cache models + work dir
+      - name: Cache models + laugh cache + work dir
         uses: actions/cache@v4
         with:
           path: |
@@ -49,9 +49,11 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           YT_COOKIE: ${{ secrets.YT_COOKIE }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
           AUTO_GENERATE: "1"
           AUTO_INTERVAL_HOURS: "6"
-          WHISPER_MODEL: "tiny"
+          WHISPER_MODEL: "small"
         run: python bot.py
 
       - name: Commit state
