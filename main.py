@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import os
 import re
-import json
+import time
 import asyncio
 import subprocess
 import requests
@@ -10,66 +10,87 @@ import edge_tts
 from faster_whisper import WhisperModel
 from deep_translator import GoogleTranslator
 
-TIKTOK_USERNAME = "theinfographicsshow"
 VOICE_NAME = "ar-SA-HamedNeural"
-MAX_VIDEOS_PER_RUN = 1
-MAX_DURATION_SECONDS = 65
-HISTORY_FILE = "processed_videos.json"
-
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+BASE_URL = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
 
-def load_history():
-    if os.path.exists(HISTORY_FILE):
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return []
-
-
-def save_history(history):
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2, ensure_ascii=False)
-
-
-def get_tiktok_video_ids(username):
-    # ط§ظ„ط·ط±ظٹظ‚ط© 1: ط¹ط¨ط± yt-dlp ط§ظ„ظ…ط¨ط§ط´ط± ظ„طµظپط­ط© طھظٹظƒ طھظˆظƒ
-    profile_url = f"https://www.tiktok.com/@{username}"
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": True,
-        "playlistend": 25,
-    }
-    ids = []
+def send_text(text):
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(profile_url, download=False)
-            for entry in info.get("entries", []):
-                vid_id = str(entry.get("id") or "")
-                dur = entry.get("duration")
-                if vid_id and (dur is None or dur <= MAX_DURATION_SECONDS):
-                    ids.append(vid_id)
+        requests.post(
+            f"{BASE_URL}/sendMessage",
+            data={"chat_id": TELEGRAM_CHAT_ID, "text": text},
+            timeout=30
+        )
     except Exception as e:
-        print(f"yt-dlp profile fetch note: {e}")
-
-    if ids:
-        return list(dict.fromkeys(ids))
-
-    # ط§ظ„ط·ط±ظٹظ‚ط© 2: ظ‚ط±ط§ط،ط© ظ…ط¹ط±ظپط§طھ ط§ظ„ظپظٹط¯ظٹظˆظ‡ط§طھ ظ…ظ† HTML ط§ظ„طµظپط­ط© ظ…ط¨ط§ط´ط±ط© ظƒط¨ط¯ظٹظ„ ط§ط­طھظٹط§ط·ظٹ
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    resp = requests.get(profile_url, headers=headers, timeout=30)
-    found = re.findall(rf"/@{re.escape(username)}/video/(\d+)", resp.text)
-    if not found:
-        found = re.findall(r'"id":"(\d{18,20})"', resp.text)
-    return list(dict.fromkeys(found))
+        print(f"Failed to send text: {e}")
 
 
-def download_tiktok_video(username, vid_id, out_path):
-    video_url = f"https://www.tiktok.com/@{username}/video/{vid_id}"
+def send_video(video_path, caption):
+    with open(video_path, "rb") as video_file:
+        resp = requests.post(
+            f"{BASE_URL}/sendVideo",
+            data={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "caption": caption[:1000],
+                "supports_streaming": True
+            },
+            files={"video": video_file},
+            timeout=180
+        )
+        resp.raise_for_status()
+
+
+def get_pending_items():
+    resp = requests.get(f"{BASE_URL}/getUpdates", params={"timeout": 10}, timeout=20)
+    resp.raise_for_status()
+    updates = resp.json().get("result", [])
+
+    items = []
+    max_update_id = None
+
+    for upd in updates:
+        uid = upd.get("update_id")
+        if uid is not None:
+            max_update_id = uid if max_update_id is None else max(max_update_id, uid)
+
+        msg = upd.get("message") or {}
+        chat_id = str(msg.get("chat", {}).get("id", ""))
+        if TELEGRAM_CHAT_ID and chat_id != TELEGRAM_CHAT_ID:
+            continue
+
+        text = msg.get("text") or msg.get("caption") or ""
+        urls = re.findall(r"https?://[^\s]+", text)
+        for u in urls:
+            items.append({"type": "url", "value": u})
+
+        video_obj = msg.get("video") or msg.get("document")
+        if video_obj:
+            mime = video_obj.get("mime_type", "")
+            if msg.get("video") or mime.startswith("video/"):
+                items.append({"type": "file", "value": video_obj.get("file_id")})
+
+    if max_update_id is not None:
+        requests.get(f"{BASE_URL}/getUpdates", params={"offset": max_update_id + 1}, timeout=15)
+
+    return items
+
+
+def download_from_telegram(file_id, out_path):
+    r = requests.get(f"{BASE_URL}/getFile", params={"file_id": file_id}, timeout=30)
+    r.raise_for_status()
+    file_path = r.json()["result"]["file_path"]
+    dl_url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
+    with requests.get(dl_url, stream=True, timeout=120) as stream:
+        stream.raise_for_status()
+        with open(out_path, "wb") as f:
+            for chunk in stream.iter_content(chunk_size=65536):
+                if chunk:
+                    f.write(chunk)
+
+
+def download_from_url(url, out_path):
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
@@ -77,7 +98,7 @@ def download_tiktok_video(username, vid_id, out_path):
         "outtmpl": out_path,
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([video_url])
+        ydl.download([url])
 
 
 def get_duration(file_path):
@@ -89,14 +110,18 @@ def get_duration(file_path):
     return float(result.stdout.strip())
 
 
-def transcribe_and_translate(video_path):
-    model = WhisperModel("base", device="cpu", compute_type="int8")
+def format_mm_ss(seconds):
+    mins = int(seconds) // 60
+    secs = int(seconds) % 60
+    return f"{mins:02d}:{secs:02d}"
+
+
+def transcribe_and_translate(video_path, model):
     segments, _ = model.transcribe(video_path, beam_size=5, language="en")
     english_text = " ".join([seg.text.strip() for seg in segments]).strip()
     if not english_text:
         return ""
-    arabic_text = GoogleTranslator(source="en", target="ar").translate(english_text)
-    return arabic_text
+    return GoogleTranslator(source="en", target="ar").translate(english_text)
 
 
 async def generate_arabic_voice(text, audio_path):
@@ -135,75 +160,62 @@ def edit_and_merge_video(raw_video, arabic_audio, final_video):
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def send_to_telegram(video_path, caption):
+async def main():
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendVideo"
-    with open(video_path, "rb") as video_file:
-        files = {"video": video_file}
-        data = {
-            "chat_id": TELEGRAM_CHAT_ID,
-            "caption": caption[:1000],
-            "supports_streaming": True
-        }
-        response = requests.post(url, data=data, files=files, timeout=180)
-        response.raise_for_status()
 
-
-async def main():
-    history = load_history()
-    all_ids = get_tiktok_video_ids(TIKTOK_USERNAME)
-    new_ids = [vid for vid in all_ids if vid not in history]
-
-    if not new_ids:
-        print("No new TikTok videos found.")
+    items = get_pending_items()
+    if not items:
+        print("No new links or videos sent to Telegram.")
         return
 
-    processed_count = 0
-    for vid_id in new_ids:
-        if processed_count >= MAX_VIDEOS_PER_RUN:
-            break
+    count = len(items)
+    # طھظ‚ط¯ظٹط± ط§ظ„ظˆظ‚طھ ط§ظ„ظ…طھظˆظ‚ط¹: ط­ظˆط§ظ„ظٹ 35 ط«ط§ظ†ظٹط© ظ„طھط­ظ…ظٹظ„ ظ†ظ…ظˆط°ط¬ ط§ظ„طµظˆطھ + 30 ط«ط§ظ†ظٹط© ظ„ظƒظ„ ظپظٹط¯ظٹظˆ
+    est_seconds = 35 + (count * 30)
+    est_time_str = format_mm_ss(est_seconds)
 
-        raw_video = f"raw_{vid_id}.mp4"
-        arabic_audio = f"voice_{vid_id}.mp3"
-        final_video = f"ready_{vid_id}.mp4"
+    send_text(
+        f"âœ… طھظ… ط§ط³طھظ„ط§ظ… {count} ظپظٹط¯ظٹظˆ/ط±ط§ط¨ط· ط¨ظ†ط¬ط§ط­!
+"
+        f"âڈ³ ط§ظ†طھط¸ط± {est_time_str} ط¯ظ‚ظٹظ‚ط© طھظ‚ط±ظٹط¨ط§ظ‹ ط±ظٹط«ظ…ط§ ظٹطھظ… ط§ظ„طھظپط±ظٹط؛ ظˆط§ظ„ط¯ط¨ظ„ط¬ط© ظˆطھط¹ط¯ظٹظ„ ط§ظ„ظپظٹط¯ظٹظˆ..."
+    )
+
+    model = WhisperModel("base", device="cpu", compute_type="int8")
+
+    for idx, item in enumerate(items, start=1):
+        raw_video = f"raw_{idx}.mp4"
+        arabic_audio = f"voice_{idx}.mp3"
+        final_video = f"ready_{idx}.mp4"
+        start_t = time.time()
 
         try:
-            print(f"Downloading TikTok video: {vid_id}")
-            download_tiktok_video(TIKTOK_USERNAME, vid_id, raw_video)
+            if item["type"] == "file":
+                download_from_telegram(item["value"], raw_video)
+            else:
+                download_from_url(item["value"], raw_video)
 
-            dur = get_duration(raw_video)
-            if dur > MAX_DURATION_SECONDS or dur < 8:
-                print(f"Skipping {vid_id}: duration {dur}s out of range")
-                history.append(vid_id)
-                save_history(history)
-                continue
-
-            print("Transcribing and translating...")
-            arabic_text = transcribe_and_translate(raw_video)
+            arabic_text = transcribe_and_translate(raw_video, model)
             if not arabic_text:
-                print(f"Skipping {vid_id}: no speech detected")
-                history.append(vid_id)
-                save_history(history)
+                send_text(f"âڑ ï¸ڈ ط§ظ„ظپظٹط¯ظٹظˆ ط±ظ‚ظ… ({idx}) ظ„ط§ ظٹط­طھظˆظٹ ط¹ظ„ظ‰ ظƒظ„ط§ظ… ط¥ظ†ط¬ظ„ظٹط²ظٹ ظˆط§ط¶ط­.")
                 continue
 
-            print("Generating Arabic voice...")
             await generate_arabic_voice(arabic_text, arabic_audio)
-
-            print("Editing video and removing copyright fingerprint...")
             edit_and_merge_video(raw_video, arabic_audio, final_video)
 
-            print("Sending to Telegram...")
-            caption = f"ًںژ¬ ظپظٹط¯ظٹظˆ ظ…ط¯ط¨ظ„ط¬ ط¬ط§ظ‡ط² ظ„ظ„ظ†ط´ط±\n\nًں“‌ ط§ظ„ظ†طµ ط§ظ„ط¹ط±ط¨ظٹ:\n{arabic_text}"
-            send_to_telegram(final_video, caption)
+            elapsed = format_mm_ss(time.time() - start_t)
+            caption = (
+                f"ًںژ¬ ط§ظ„ظپظٹط¯ظٹظˆ ط±ظ‚ظ… ({idx}/{count}) ط¬ط§ظ‡ط² ظ„ظ„ظ†ط´ط±!
+"
+                f"âڈ±ï¸ڈ ظ…ط¯ط© ط§ظ„ظ…ط¹ط§ظ„ط¬ط©: {elapsed}
 
-            history.append(vid_id)
-            save_history(history)
-            processed_count += 1
-            print(f"Done: {vid_id}")
+"
+                f"ًں“‌ ط§ظ„ظ†طµ ط§ظ„ط¹ط±ط¨ظٹ:
+{arabic_text}"
+            )
+            send_video(final_video, caption)
 
         except Exception as e:
-            print(f"Error on {vid_id}: {e}")
+            send_text(f"â‌Œ طھط¹ط°ظ‘ط± ظ…ط¹ط§ظ„ط¬ط© ط§ظ„ط¹ظ†طµط± ط±ظ‚ظ… ({idx}): {str(e)[:200]}")
         finally:
             for f in [raw_video, arabic_audio, final_video]:
                 if os.path.exists(f):
