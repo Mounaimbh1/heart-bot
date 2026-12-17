@@ -1,41 +1,67 @@
-name: Telegram Direct Dubbing Bot
+name: telegram-dub-bot
 
 on:
   schedule:
-    # ظٹظپط­طµ ط§ظ„ط±ط³ط§ط¦ظ„ ط§ظ„ط¬ط¯ظٹط¯ط© طھظ„ظ‚ط§ط¦ظٹط§ظ‹ ظƒظ„ 15 ط¯ظ‚ظٹظ‚ط©
-    - cron: '*/15 * * * *'
+    - cron: "*/15 * * * *"
   workflow_dispatch:
 
+# يمنع تشغيل نسختين معًا (لا يُلغي الجارية)
+concurrency:
+  group: telegram-dub-bot
+  cancel-in-progress: false
+
 permissions:
-  contents: read
+  contents: write   # لازم لحفظ offset في المستودع
 
 jobs:
-  process-telegram-queue:
+  run:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 350
+
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.10
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
-          cache: 'pip'
+          python-version: "3.11"
+          cache: pip
 
       - name: Install FFmpeg
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
 
-      - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -U yt-dlp
-          pip install -r requirements.txt
+      - name: Install Python deps
+        run: pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Run Direct Dubbing Bot
+      - name: Cache Whisper model + work dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dubbot
+            ~/.cache/huggingface
+          key: models-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: models-${{ runner.os }}-
+
+      - name: Run bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python main.py
+          TARGET_LANG: ar
+          WHISPER_MODEL: small
+          MAX_DURATION: "600"
+        run: python bot.py
+
+      - name: Commit state (offset)
+        if: always()
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bot_state.json 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update bot state [skip ci]"
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+            git push || echo "push failed (ignored)"
+          fi
