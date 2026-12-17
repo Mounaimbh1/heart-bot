@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Funny Arabic Shorts Generator Bot — 100% free stack on GitHub Actions.
-Workflow:
-  1. Fetch a real moving funny/AI animal clip (no API key: PullPush / Reddit public JSON / yt-dlp).
-  2. Pick a fresh Egyptian/Arabic comedic voiceover script (built-in bank, no paid API).
-  3. Synthesize per-line voiceover with edge-tts (fallback gTTS) and measure exact timing.
-  4. Build vertical 1080x1920 motion video:
-       - blurred moving background (same clip)
-       - centered full-motion foreground video
-       - burned-in synchronized Arabic ASS subtitles (Noto Sans Arabic)
-       - synthesized comedic boom SFX
-  5. Send the final MP4 to Telegram (automatic or via /new / link).
+Moroccan Darija Funny Shorts Bot — 100% free stack on GitHub Actions.
+Features:
+  - Real moving funny/AI clips (PullPush / Reddit public JSON / yt-dlp)
+  - Moroccan Darija voices (ar-MA-JamalNeural / ar-MA-MounaNeural)
+  - Expressive per-line prosody (rate/pitch/volume) for comedic interaction
+  - Synthesized comedic SFX (vine boom, boing, whoosh, scratch, pop, riser)
+  - Scene-cut detection via ffmpeg to react to video motion
+  - Optional speech transcription (faster-whisper tiny) + MSA->Moroccan Darija adaptation
+  - Burned-in synchronized Moroccan ASS subtitles + Telegram delivery
 """
 
 from __future__ import annotations
@@ -43,7 +41,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)-7s | %(message)s",
     stream=sys.stdout,
 )
-log = logging.getLogger("funnyshorts")
+log = logging.getLogger("funny_darija")
 
 BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
 CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
@@ -60,6 +58,9 @@ CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "du
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 AUTO_GENERATE = os.environ.get("AUTO_GENERATE", "1") == "1"
+AUTO_INTERVAL_HOURS = float(os.environ.get("AUTO_INTERVAL_HOURS", "6"))
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
+
 TG_MAX_DOWNLOAD = 20 * 1024 * 1024
 TG_MAX_UPLOAD = 50 * 1024 * 1024
 
@@ -68,101 +69,88 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
-VOICES = [
-    "ar-EG-ShakirNeural",
-    "ar-EG-SalmaNeural",
-    "ar-SA-HamedNeural",
-    "ar-SA-ZariyahNeural",
-]
+# أصوات مغربية أصلية مع بدائل
+MA_VOICES = ["ar-MA-JamalNeural", "ar-MA-MounaNeural"]
+FALLBACK_VOICES = ["ar-EG-ShakirNeural", "ar-SA-HamedNeural"]
+
+# إعدادات النبرة التفاعلية حسب الانفعال
+EMOTIONS = {
+    "shock":     {"rate": "+24%", "pitch": "+28Hz", "volume": "+35%", "sfx": "boom"},
+    "hype":      {"rate": "+30%", "pitch": "+35Hz", "volume": "+30%", "sfx": "pop"},
+    "ironic":    {"rate": "+6%",  "pitch": "-16Hz", "volume": "+10%", "sfx": "scratch"},
+    "suspense":  {"rate": "-10%", "pitch": "-12Hz", "volume": "+15%", "sfx": "riser"},
+    "punchline": {"rate": "+18%", "pitch": "+22Hz", "volume": "+30%", "sfx": "boom"},
+    "cta":       {"rate": "+15%", "pitch": "+15Hz", "volume": "+20%", "sfx": "whoosh"},
+}
 
 HELP_TEXT = (
-    "🤖 بوت الفيديوهات الكوميدية التلقائي\n\n"
+    "🤖 بوت الفيديوهات الكوميدية بالدارجة المغربية\n\n"
     "أرسل /new لتوليد فيديو كوميدي متحرك جديد فورًا.\n"
-    "أو أرسل رابط فيديو (TikTok/YouTube/Reels) وسأحوّله لفيديو كوميدي عربي.\n"
+    "أو أرسل رابط فيديو وسأحوّله لفيديو كوميدي مغربي بنبرة تفاعلية.\n"
     "أرسل /ping للتأكد من أن البوت يعمل."
 )
 
-# مكتبة سكربتات كوميدية عربية (مقسمة لسطور قصيرة لمزامنة الترجمة بدقة)
-SCRIPTS = [
+# --------------------------------------------------------------------------- #
+# Moroccan Darija comedic scripts (emotion, text, pause_after_sec)
+# --------------------------------------------------------------------------- #
+
+MA_SCRIPTS = [
     [
-        "يا جماعة الخير شوفوا الكائن ده",
-        "أنا مش عارف ده كلب ولا مدير شركة",
-        "بص على النظرة دي كأنه هو اللي بيدفع الإيجار",
-        "لو شوفتوا في الشارع ابعدوا عنه",
-        "ده شكله مش بيسامح بسرعة",
-        "تابعنا عشان يوصلك كل جديد",
+        ("shock",     "وووواع! شوفو هاد الكائن الله يرحم والديه!", 0.35),
+        ("ironic",    "واش هادا كلب ولا مدير شركة كيبغي يخلص لينا السولدي؟", 0.40),
+        ("hype",      "شوف هاد النظرة أ خويا! كأنو هو اللي خالص الإيجار!", 0.35),
+        ("suspense",  "صراحة لو لقيتو فالزنقة غادي ندوز ليه الطريق...", 0.35),
+        ("punchline", "هاد الوحش ماشي كيسامح بسرعة! تابعنا أ صاحبي!", 0.35),
     ],
     [
-        "اسمعوا بقى القصة من أولها",
-        "صاحبنا ده قرر يفتح شركة عقارات",
-        "وطبعاً مفيش حد يقدر يتفاوض معاه",
-        "كل ما حد يسأل عن الإيجار يبصله بالشكل ده",
-        "النتيجة إن الشقة اتباعت في ثانية",
-        "شارك الفيديو لو ضحكت",
+        ("shock",     "واش راكم كتشوفو هاد الشي؟ والله غير مهلول!", 0.30),
+        ("hype",      "راه واقف تما بحال شي بطل عالمي!", 0.35),
+        ("ironic",    "أول مرة كنشوف كائن عندو هاد الثقة فالنفس!", 0.40),
+        ("suspense",  "غير شوف العضلات وشنو كيدير دابا...", 0.35),
+        ("punchline", "الحقيقة هادا ماشي حيوان، هادا نيت شخصية كرتونية!", 0.30),
+        ("cta",       "دير لايك وتابعنا باش يوصلك كل شي مضحك!", 0.30),
     ],
     [
-        "لحظة واحدة بس",
-        "هو ده بيعمل إيه في نص النهار ده",
-        "أنا لو مكان اللي قدامه كنت جريت من زمان",
-        "شوف العضلات دي كأنه داخل بطولة عالمية",
-        "بس الحقيقة إنه بيدور على أكل",
-        "كوميديا من الآخر بجد",
+        ("suspense",  "تسنى تسنى... شوف أشنو غادي يوقع دابا!", 0.40),
+        ("hype",      "آاااه ها هو دارها! شوف الحركة!", 0.30),
+        ("ironic",    "أصاحبي هادا كيبغي غير يستعرض قدام الكاميرا!", 0.40),
+        ("shock",     "عمرنا شفنا هاد الشي فحياتنا!", 0.35),
+        ("punchline", "الله ياخد العقل! هاد القالب كيضحك بزاف!", 0.35),
     ],
     [
-        "حد شاف الموظف ده قبل كده",
-        "ده داخل الاجتماع كأنه صاحب الشركة",
-        "ولا كأنه هو اللي بيوزع الرواتب",
-        "أنا متأكد إنه لو طلب زيادة هتجيبه فوراً",
-        "شوفوا الثقة في النفس دي",
-        "مين فيكم شبهه في الشغل",
+        ("shock",     "شوفو الموظف الجديد داخل للاجتماع!", 0.35),
+        ("ironic",    "داخل بحال شي مدير عام كيبغي يزيد فالرواتب!", 0.40),
+        ("hype",      "شوف الثقة! حتى المدير خاف منو!", 0.35),
+        ("suspense",  "غير وإلا طلب الزيادة غادي يعطيوه ديراكت...", 0.40),
+        ("punchline", "واش نتا شبه لهاد الوحش فاش كتكون فالخدمة؟", 0.35),
     ],
     [
-        "في موقف محرج حصل النهاردة",
-        "صاحبنا ده كان ماشي في حاله",
-        "وفجأة لقى الكاميرا قدامه",
-        "فقرر يعمل حركة استعراضية",
-        "النتيجة كانت صدمة للجميع",
-        "اضحك من قلبك وشارك الفيديو",
+        ("shock",     "يا لطيف! شوف شكون طلع معانا فالطوموبيل!", 0.35),
+        ("hype",      "راه مساند يديه بحال شي باتمان!", 0.35),
+        ("ironic",    "كيبان ليا هو اللي غادي يسوق ماشي حنا!", 0.40),
+        ("suspense",  "غير شوف النظرة اللي كيعطينا دابا...", 0.40),
+        ("punchline", "واخا أ صاحبي، صافي بقى هادا كيحميك فكل طريق!", 0.35),
     ],
     [
-        "لو الحيوانات كان ليها اجتماعات",
-        "فأكيد ده كان المدير بتاعهم",
-        "شوف وقفته وقول لي مين يقدر يقف قدامه",
-        "حتى الأسد نفسه هيطلب إذن قبل ما يدخل",
-        "ده مش حيوان ده شخصية كرتونية حقيقية",
-        "تابعنا لمزيد من المواقف المضحكة",
+        ("shock",     "واع راك كتشوف! هادا مولد بالذكاء الاصطناعي!", 0.30),
+        ("hype",      "شوف العضلات! واقيلا دار لي جيم!", 0.35),
+        ("ironic",    "عندو هيبة أكثر مني ومنك مجموعين!", 0.40),
+        ("suspense",  "دابا شوف الحركة اللي غادي يدير...", 0.35),
+        ("punchline", "والله غير ضحكتيني من القلب! شارك الفيديو!", 0.35),
     ],
     [
-        "مشهد لا يصدق",
-        "شوفوا السرعة والحركة دي",
-        "ولا كأنه بيلعب في فيلم أكشن",
-        "والناس واقفة بتتفرج ومش مصدقة",
-        "لو مكانه كنت وقعت من أول ثانية",
-        "اكتب في التعليقات رأيك",
+        ("hype",      "أولالا! شوف السرعة والحركة!", 0.30),
+        ("shock",     "هادا كيدير أكشن فالنص النهار!", 0.35),
+        ("ironic",    "ولا كأنو تيصور ففيلم هوليوود!", 0.40),
+        ("suspense",  "غير شوف أشنو غادي يدير من بعد...", 0.35),
+        ("punchline", "أنا لو كنت مكانو كون طحت من أول ثانية!", 0.35),
     ],
     [
-        "فيه مثل بيقول العقل السليم",
-        "بس صاحبنا ده فاهمها بطريقة تانية خالص",
-        "شوف الحركات دي كأنه بيدير أوركسترا",
-        "ومحدش فاهم هو عايز يوصل لإيه",
-        "بس المهم إنه مبسوط وده اللي يهمنا",
-        "متابعة ممتعة",
-    ],
-    [
-        "استعدوا للمفاجأة",
-        "اللي هتشوفوه دلوقتي مش طبيعي",
-        "بصوا على رد الفعل ده",
-        "ثانية واحدة وتلاقي الدنيا اتقلبت",
-        "أنا شفت الفيديو خمس مرات ولسه بضحك",
-        "شير لصاحبك اللي بيحب الكوميديا",
-    ],
-    [
-        "في ناس بتتولد موهوبة",
-        "وناس بتتعلم، وناس تانية ربنا كرمها",
-        "بس ده كسر القاعدة خالص",
-        "شوف الأداء والثقة دي",
-        "لو شفته في الشارع هتطلب منه أوتوجراف",
-        "كوميديا خفيفة تفرح القلب",
+        ("shock",     "لحظة واحدة بس! أشنو هادا؟!", 0.30),
+        ("hype",      "والله غير عجبني هاد الوحش!", 0.35),
+        ("ironic",    "كيبان ليا راه عارف راسو مشهور دابا!", 0.40),
+        ("suspense",  "شوف العينين مزيان... راه مخطط لشي حاجة!", 0.40),
+        ("punchline", "صافي ضحكتي معايا؟ كتب في التعليقات وشارك!", 0.35),
     ],
 ]
 
@@ -186,7 +174,6 @@ def run(cmd, timeout: int = 1200, check: bool = True, cwd: Path | None = None) -
 
 
 def tg(method: str, http_timeout: int = 60, **params):
-    """Telegram API call. Uses http_timeout to avoid clash with Telegram's 'timeout' param."""
     resp = requests.post(f"{API}/{method}", json=params, timeout=http_timeout)
     data = resp.json()
     if not data.get("ok"):
@@ -211,10 +198,17 @@ def load_state() -> dict:
                 data.setdefault("processed", [])
                 data.setdefault("seen_clips", [])
                 data.setdefault("used_scripts", [])
+                data.setdefault("last_auto_gen", 0)
                 return data
         except Exception as exc:
             log.warning("bad state file: %s", exc)
-    return {"offset": 0, "processed": [], "seen_clips": [], "used_scripts": []}
+    return {
+        "offset": 0,
+        "processed": [],
+        "seen_clips": [],
+        "used_scripts": [],
+        "last_auto_gen": 0,
+    }
 
 
 def save_state(state: dict):
@@ -284,7 +278,6 @@ def _extract_video_from_post(post: dict):
         return {"id": post_id, "url": raw_url, "score": score, "duration": 30.0}
 
     if "v.redd.it" in raw_url:
-        # Pass page URL to yt-dlp fallback if needed
         return {"id": post_id, "url": raw_url, "score": score, "duration": 30.0, "ytdlp": True}
 
     return None
@@ -295,7 +288,6 @@ def fetch_candidates() -> list[dict]:
     candidates: list[dict] = []
     seen_ids: set[str] = set()
 
-    # Source 1: PullPush open Reddit archive (does not block datacenter IPs)
     for sub in SUBREDDITS[:5]:
         try:
             r = requests.get(
@@ -313,7 +305,6 @@ def fetch_candidates() -> list[dict]:
         except Exception as exc:
             log.warning("pullpush %s failed: %s", sub, exc)
 
-    # Source 2: Reddit public JSON
     if len(candidates) < 5:
         for sub in SUBREDDITS:
             try:
@@ -374,7 +365,7 @@ def pick_and_download_clip(state: dict, workdir: Path) -> tuple[Path, str]:
 
     unseen = [c for c in candidates if c["id"] not in seen]
     if not unseen:
-        unseen = candidates  # reset if all seen
+        unseen = candidates
 
     random.shuffle(unseen[:20])
     for cand in unseen[:12]:
@@ -393,28 +384,121 @@ def pick_and_download_clip(state: dict, workdir: Path) -> tuple[Path, str]:
 
 
 # --------------------------------------------------------------------------- #
-# Voiceover + exact timing + ASS subtitles
+# Speech transcription + Moroccan Darija adaptation (optional)
 # --------------------------------------------------------------------------- #
 
-async def _edge_save(text: str, voice: str, out_path: Path):
+DARIJA_MAP = [
+    (r"\bماذا\b", "أشنو"), (r"\bلماذا\b", "علاش"), (r"\bكيف\b", "كيفاش"),
+    (r"\bأين\b", "فين"), (r"\bمتى\b", "فوقاش"), (r"\bهذا\b", "هاد"),
+    (r"\bهذه\b", "هادي"), (r"\bهؤلاء\b", "هاد الناس"), (r"\bالذي\b", "اللي"),
+    (r"\bالتي\b", "اللي"), (r"\bالذين\b", "اللي"), (r"\bالآن\b", "دابا"),
+    (r"\bجدا\b", "بزاف"), (r"\bكثيرا\b", "بزاف"), (r"\bسوف\b", "غادي"),
+    (r"\bليس\b", "ماشي"), (r"\bيوجد\b", "كاين"), (r"\bإنه\b", "راه"),
+    (r"\bإنها\b", "راه"), (r"\bحقا\b", "بصح"), (r"\bحسنا\b", "واخا"),
+    (r"\bطيب\b", "صافي"), (r"\bربما\b", "واقيلا"), (r"\bدائما\b", "ديما"),
+    (r"\bفقط\b", "غير"), (r"\bأيضا\b", "تاني"), (r"\bسيارة\b", "طوموبيل"),
+    (r"\bنقود\b", "دراهم"), (r"\bأموال\b", "دراهم"), (r"\bطعام\b", "ماكلة"),
+    (r"\bعمل\b", "خدمة"), (r"\bصديق\b", "أ صاحبي"), (r"\bرجل\b", "راجل"),
+    (r"\bامرأة\b", "مرا"), (r"\bممتاز\b", "زوين بزاف"), (r"\bلا أصدق\b", "ما كنصدقش"),
+    (r"\bيا إلهي\b", "يا لطيف"), (r"\bيا ربي\b", "يا لطيف"),
+]
+
+
+def msa_to_moroccan(text: str) -> str:
+    out = text.strip()
+    for pat, rep in DARIJA_MAP:
+        out = re.sub(pat, rep, out)
+    # لمسات دارجة طبيعية إذا كان النص قصيرًا/رسميًا
+    if out and not any(w in out for w in ["أشنو", "علاش", "بزاف", "دابا", "صافي", "واخا", "راه"]):
+        out = "شوف أ صاحبي: " + out
+    return out
+
+
+def transcribe_if_speech(video: Path, workdir: Path) -> tuple[str | None, str | None]:
+    """Returns (arabic_moroccan_text or None, detected_lang or None)."""
+    try:
+        wav16k = workdir / "probe16k.wav"
+        run([
+            "ffmpeg", "-y", "-i", str(video),
+            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+            "-t", "30", str(wav16k),
+        ], timeout=180, cwd=workdir)
+
+        from faster_whisper import WhisperModel
+        model = WhisperModel(
+            WHISPER_MODEL,
+            device="cpu",
+            compute_type="int8",
+            download_root=str(CACHE_DIR / "whisper"),
+        )
+        seg_iter, info = model.transcribe(str(wav16k), beam_size=1, vad_filter=True)
+        parts = [(s.text or "").strip() for s in seg_iter]
+        raw = " ".join(p for p in parts if p).strip()
+        lang = (getattr(info, "language", None) or "en").lower()
+
+        if len(raw.split()) < 3:
+            return None, lang
+
+        if lang != "ar":
+            from deep_translator import GoogleTranslator
+            try:
+                raw = GoogleTranslator(source=lang, target="ar").translate(raw)
+            except Exception as exc:
+                log.warning("translate failed: %s", exc)
+                return None, lang
+
+        darija = msa_to_moroccan(raw)
+        return darija, lang
+    except Exception as exc:
+        log.warning("transcription skipped/failed: %s", exc)
+        return None, None
+
+
+def script_from_transcript(darija_text: str):
+    """Break adapted Darija text into expressive comedic segments."""
+    words = darija_text.split()
+    chunks = []
+    size = max(4, math.ceil(len(words) / 4))
+    for i in range(0, len(words), size):
+        chunks.append(" ".join(words[i:i + size]))
+
+    emotions = ["shock", "ironic", "suspense", "punchline"]
+    result = [("shock", "شوفو هاد الفيديو أ جماعة! أشنو هادا؟!", 0.30)]
+    for idx, ch in enumerate(chunks[:4]):
+        emo = emotions[min(idx, len(emotions) - 1)]
+        result.append((emo, ch + "!", 0.30))
+    result.append(("cta", "واش ضحكتي؟ شارك الفيديو وتابعنا أ صاحبو!", 0.30))
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Voiceover + SFX + ASS subtitles
+# --------------------------------------------------------------------------- #
+
+async def _edge_save(text: str, voice: str, out_path: Path, rate: str, pitch: str, volume: str):
     import edge_tts
-    communicate = edge_tts.Communicate(text, voice, rate="+8%")
+    communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, volume=volume)
     await communicate.save(str(out_path))
 
 
-def synth_line(text: str, voice: str, out_mp3: Path) -> bool:
-    for attempt in range(3):
-        try:
-            asyncio.run(_edge_save(text, voice, out_mp3))
-            if out_mp3.exists() and out_mp3.stat().st_size > 1000:
-                return True
-        except Exception as exc:
-            log.warning("edge-tts attempt %d failed: %s", attempt + 1, exc)
-            time.sleep(2 + attempt * 2)
+def synth_line_expressive(text: str, out_mp3: Path, emo: dict) -> bool:
+    candidates = MA_VOICES + FALLBACK_VOICES
+    for voice in candidates:
+        for attempt in range(2):
+            try:
+                asyncio.run(_edge_save(
+                    text, voice, out_mp3,
+                    rate=emo["rate"], pitch=emo["pitch"], volume=emo["volume"],
+                ))
+                if out_mp3.exists() and out_mp3.stat().st_size > 1000:
+                    return True
+            except Exception as exc:
+                log.warning("edge-tts %s attempt %d failed: %s", voice, attempt + 1, exc)
+                time.sleep(1.5 + attempt * 2)
 
     try:
         from gtts import gTTS
-        gTTS(text=text, lang=voice[:2], slow=False).save(str(out_mp3))
+        gTTS(text=text, lang="ar", slow=False).save(str(out_mp3))
         return out_mp3.exists()
     except Exception as exc:
         log.error("gTTS fallback failed: %s", exc)
@@ -429,7 +513,7 @@ def _fmt_ts(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def write_ass(lines: list[tuple[float, float, str]], path: Path):
+def write_ass(lines: list[tuple[float, float, str, str]], path: Path):
     header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -439,60 +523,139 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Noto Sans Arabic,64,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,2,50,50,220,1
+Style: Default,Noto Sans Arabic,68,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,2,50,50,240,1
+Style: Shock,Noto Sans Arabic,74,&H00FFFFFF,&H000000FF,&H0000D7FF,&H80000000,-1,0,0,0,100,100,0,0,1,7,2,2,50,50,240,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     ev = []
-    for start, end, text in lines:
+    for start, end, style, text in lines:
         safe = text.replace("\n", "\\N").strip()
-        ev.append(f"Dialogue: 0,{_fmt_ts(start)},{_fmt_ts(end)},Default,,0,0,0,,{{\\fad(100,100)}}{safe}")
+        anim = r"{\fad(80,80)\fscx108\fscy108\t(0,90,\fscx100\fscy100)}"
+        ev.append(f"Dialogue: 0,{_fmt_ts(start)},{_fmt_ts(end)},{style},,0,0,0,,{anim}{safe}")
     path.write_text(header + "\n".join(ev) + "\n", encoding="utf-8")
 
 
-def _synth_boom_wav(path: Path, sample_rate: int = 44100):
-    """Create a short low-frequency comedic boom SFX in pure Python."""
-    n = int(0.45 * sample_rate)
-    frames = bytearray()
-    for i in range(n):
-        t = i / sample_rate
-        freq = 120 * math.exp(-t * 3.5) + 42
-        env = math.exp(-t * 7.0)
-        val = int(32767 * 0.65 * env * math.sin(2 * math.pi * freq * t))
-        frames += struct.pack("<h", max(-32768, min(32767, val)))
+def synth_sfx(kind: str, path: Path, sr: int = 44100) -> Path:
+    """Pure-Python comedic SFX generator."""
+    if kind == "boom":
+        dur = 0.55
+        n = int(dur * sr)
+        frames = bytearray()
+        for i in range(n):
+            t = i / sr
+            freq = 115 * math.exp(-t * 4.0) + 36
+            env = math.exp(-t * 6.5)
+            val = int(32767 * 0.75 * env * math.sin(2 * math.pi * freq * t))
+            frames += struct.pack("<h", max(-32768, min(32767, val)))
+    elif kind == "pop":
+        dur = 0.14
+        n = int(dur * sr)
+        frames = bytearray()
+        for i in range(n):
+            t = i / sr
+            freq = 420 + 700 * (t / dur)
+            env = math.exp(-t * 24)
+            val = int(32767 * 0.55 * env * math.sin(2 * math.pi * freq * t))
+            frames += struct.pack("<h", max(-32768, min(32767, val)))
+    elif kind == "scratch":
+        dur = 0.20
+        n = int(dur * sr)
+        frames = bytearray()
+        prev = 0.0
+        for i in range(n):
+            t = i / sr
+            noise = random.uniform(-1, 1)
+            # simple low-pass + buzz
+            prev = 0.7 * prev + 0.3 * noise
+            env = math.exp(-t * 9)
+            val = int(32767 * 0.45 * env * prev)
+            frames += struct.pack("<h", max(-32768, min(32767, val)))
+    elif kind == "riser":
+        dur = 0.40
+        n = int(dur * sr)
+        frames = bytearray()
+        for i in range(n):
+            t = i / sr
+            freq = 200 + 700 * (t / dur) ** 1.4
+            env = (t / dur) * 0.65
+            val = int(32767 * env * math.sin(2 * math.pi * freq * t))
+            frames += struct.pack("<h", max(-32768, min(32767, val)))
+    else:  # whoosh / boing
+        dur = 0.34
+        n = int(dur * sr)
+        frames = bytearray()
+        for i in range(n):
+            t = i / sr
+            env = math.sin(math.pi * min(t / dur, 1.0)) ** 2
+            freq = 220 + 160 * math.sin(2 * math.pi * 8 * t)
+            val = int(32767 * 0.38 * env * math.sin(2 * math.pi * freq * t))
+            frames += struct.pack("<h", max(-32768, min(32767, val)))
+
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
+        wf.setframerate(sr)
         wf.writeframes(frames)
+    return path
 
 
-def build_voiceover_and_subs(script_lines: list[str], workdir: Path):
+def detect_scene_cuts(video: Path, max_dur: float = 30.0) -> list[float]:
+    """Detect action/scene peaks to trigger interactive reactions."""
+    out = run([
+        "ffmpeg", "-i", str(video), "-t", f"{max_dur}",
+        "-vf", "select='gt(scene,0.28)',showinfo",
+        "-f", "null", "-",
+    ], timeout=120, check=False)
+    cuts = []
+    for m in re.finditer(r"pts_time:([0-9.]+)", out):
+        try:
+            ts = float(m.group(1))
+            if ts > 0.5:
+                cuts.append(ts)
+        except Exception:
+            pass
+    # keep up to 4 evenly spread unique cuts
+    uniq = []
+    for c in cuts:
+        if not uniq or c - uniq[-1] > 1.2:
+            uniq.append(c)
+    return uniq[:4]
+
+
+def build_voiceover_and_subs(script: list[tuple[str, str, float]], workdir: Path,
+                             scene_cuts: list[float]):
     """Returns (voiceover_wav, subs_ass, total_duration)."""
-    sample_rate = 44100
-    voice = random.choice(VOICES)
-    log.info("using voice: %s", voice)
-
+    sr = 44100
     master_pcm = bytearray()
-    sub_entries: list[tuple[float, float, str]] = []
+    sub_entries: list[tuple[float, float, str, str]] = []
     cursor_frames = 0
-    pause_frames = int(0.18 * sample_rate)
 
-    for idx, line in enumerate(script_lines):
+    # Pre-generate SFX files
+    sfx_cache = {}
+    for kind in {"boom", "pop", "scratch", "riser", "whoosh"}:
+        sfx_cache[kind] = synth_sfx(kind, workdir / f"sfx_{kind}.wav", sr)
+
+    # Track where to put SFX (in frames)
+    sfx_events: list[tuple[int, str, float]] = []
+
+    for idx, item in enumerate(script):
+        emo_name, line, pause_after = item
+        emo = EMOTIONS.get(emo_name, EMOTIONS["shock"])
+
         mp3 = workdir / f"tts_{idx:02d}.mp3"
         wav = workdir / f"tts_{idx:02d}.wav"
 
-        if not synth_line(line, voice, mp3):
-            # fallback silence
-            dur_frames = int(1.2 * sample_rate)
+        if not synth_line_expressive(line, mp3, emo):
+            dur_frames = int(1.1 * sr)
             master_pcm += b"\x00\x00" * dur_frames
-            cursor_frames += dur_frames + pause_frames
+            cursor_frames += dur_frames + int(pause_after * sr)
             continue
 
         run([
             "ffmpeg", "-y", "-i", str(mp3),
-            "-ar", str(sample_rate), "-ac", "1", "-c:a", "pcm_s16le",
+            "-ar", str(sr), "-ac", "1", "-c:a", "pcm_s16le",
             str(wav),
         ], timeout=120, cwd=workdir)
 
@@ -500,43 +663,57 @@ def build_voiceover_and_subs(script_lines: list[str], workdir: Path):
             frames = wf.readframes(wf.getnframes())
             n_frames = wf.getnframes()
 
-        dur = n_frames / sample_rate
-        start_s = cursor_frames / sample_rate
-        end_s = start_s + dur + 0.10
-        sub_entries.append((start_s, end_s, line))
+        dur = n_frames / sr
+        start_s = cursor_frames / sr
+        end_s = start_s + dur + 0.12
+        style = "Shock" if emo_name in ("shock", "hype", "punchline") else "Default"
+        sub_entries.append((start_s, end_s, style, line))
+
+        # Place SFX at start of line (slightly before voice)
+        sfx_kind = emo["sfx"]
+        if sfx_kind:
+            sfx_events.append((max(0, cursor_frames - int(0.04 * sr)), sfx_kind, 0.28))
 
         master_pcm += frames
+        pause_frames = int(pause_after * sr)
         master_pcm += b"\x00\x00" * pause_frames
         cursor_frames += n_frames + pause_frames
 
-    # Add tail silence (0.5s)
-    tail_frames = int(0.5 * sample_rate)
+    # Tail
+    tail_frames = int(0.45 * sr)
     master_pcm += b"\x00\x00" * tail_frames
     cursor_frames += tail_frames
 
-    # Mix boom SFX at start
-    boom = workdir / "boom.wav"
-    _synth_boom_wav(boom, sample_rate)
-    with wave.open(str(boom), "rb") as wf:
-        boom_samples = struct.unpack(f"<{wf.getnframes()}h", wf.readframes(wf.getnframes()))
+    # Mix scene-cut extra SFX (interactive with video motion)
+    total_frames = len(master_pcm) // 2
+    for cut in scene_cuts:
+        frame_pos = int(cut * sr)
+        if 0 < frame_pos < total_frames - sr // 2:
+            sfx_events.append((frame_pos, random.choice(["whoosh", "pop", "scratch"]), 0.22))
 
-    pcm_samples = list(struct.unpack(f"<{len(master_pcm) // 2}h", master_pcm))
-    for i, bs in enumerate(boom_samples[: len(pcm_samples)]):
-        mixed = int(pcm_samples[i] * 0.9 + bs * 0.35)
-        pcm_samples[i] = max(-32768, min(32767, mixed))
-    master_pcm = struct.pack(f"<{len(pcm_samples)}h", *pcm_samples)
+    # Mix PCM
+    pcm = list(struct.unpack(f"<{total_frames}h", master_pcm))
+    for frame_pos, kind, gain in sfx_events:
+        with wave.open(str(sfx_cache[kind]), "rb") as wf:
+            samples = struct.unpack(f"<{wf.getnframes()}h", wf.readframes(wf.getnframes()))
+        for i, s in enumerate(samples):
+            pos = frame_pos + i
+            if pos >= total_frames:
+                break
+            mixed = int(pcm[pos] + s * gain)
+            pcm[pos] = max(-32768, min(32767, mixed))
 
+    master_pcm = struct.pack(f"<{total_frames}h", *pcm)
     voice_wav = workdir / "voiceover.wav"
     with wave.open(str(voice_wav), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
+        wf.setframerate(sr)
         wf.writeframes(master_pcm)
 
     subs_path = workdir / "subs.ass"
     write_ass(sub_entries, subs_path)
-
-    total_dur = cursor_frames / sample_rate
+    total_dur = total_frames / sr
     return voice_wav, subs_path, total_dur
 
 
@@ -612,59 +789,97 @@ def send_video(chat_id: str, path: Path, caption: str):
 # Generation job
 # --------------------------------------------------------------------------- #
 
-def generate_funny_video(state: dict, target_chat: str, custom_url: str | None = None):
+def generate_funny_video(state: dict, target_chat: str,
+                         custom_url: str | None = None, is_auto: bool = False):
     workdir = Path(tempfile.mkdtemp(prefix="funny_", dir=str(CACHE_DIR)))
     try:
-        send_message(target_chat, "🎬 جارٍ تجهيز فيديو كوميدي متحرك جديد...")
+        send_message(target_chat, "🎬 جارٍ تجهيز فيديو كوميدي متحرك بالدارجة المغربية...")
+
+        clip_path = None
+        clip_id = None
 
         if custom_url:
             log.info("downloading custom url: %s", custom_url)
-            template = str(workdir / "input.%(ext)s")
-            run([
-                sys.executable, "-m", "yt_dlp",
-                "-f", "b[height<=720]/b",
-                "--no-playlist", "--no-warnings",
-                "-o", template,
-                custom_url,
-            ], timeout=900)
-            candidates = sorted(workdir.glob("input.*"))
-            if not candidates:
-                raise RuntimeError("تعذر تنزيل الفيديو من الرابط")
-            clip_path = candidates[0]
-            clip_id = f"url_{int(time.time())}"
-        else:
+            try:
+                template = str(workdir / "input.%(ext)s")
+                run([
+                    sys.executable, "-m", "yt_dlp",
+                    "-f", "b[height<=720]/b",
+                    "--no-playlist", "--no-warnings",
+                    "-o", template,
+                    custom_url,
+                ], timeout=900)
+                candidates = sorted(workdir.glob("input.*"))
+                if not candidates:
+                    raise RuntimeError("no output file")
+                clip_path = candidates[0]
+                clip_id = f"url_{int(time.time())}"
+            except Exception as exc:
+                log.warning("custom url failed: %s", exc)
+                send_message(
+                    target_chat,
+                    "⚠️ تعذر تنزيل الرابط (TikTok قد يحظر خوادم GitHub)، سأستخدم مقطعًا كوميديًا تلقائيًا بدلًا منه.",
+                )
+
+        if clip_path is None:
             clip_path, clip_id = pick_and_download_clip(state, workdir)
 
-        # اختيار سكربت غير مستخدم مؤخرًا
-        used = set(state.get("used_scripts") or [])
-        avail = [i for i in range(len(SCRIPTS)) if i not in used]
-        if not avail:
-            used.clear()
-            avail = list(range(len(SCRIPTS)))
-        script_idx = random.choice(avail)
-        script_lines = SCRIPTS[script_idx]
-        used.add(script_idx)
-        state["used_scripts"] = sorted(used)[-100:]
+        # Normalize input to input.mp4 for ffmpeg filters
+        normalized = workdir / "input.mp4"
+        if clip_path.resolve() != normalized.resolve():
+            run([
+                "ffmpeg", "-y", "-i", str(clip_path),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                "-c:a", "aac", "-b:a", "128k", str(normalized),
+            ], timeout=600, cwd=workdir)
+            clip_path = normalized
+
+        # 1) Detect scene cuts for reactive SFX
+        scene_cuts = detect_scene_cuts(clip_path, max_dur=30.0)
+        log.info("detected scene cuts: %s", scene_cuts)
+
+        # 2) Try speech transcription -> Moroccan Darija; otherwise native Moroccan script
+        script = None
+        darija_text, orig_lang = transcribe_if_speech(clip_path, workdir)
+        if darija_text:
+            log.info("speech detected (%s) -> adapted Darija: %s", orig_lang, darija_text[:120])
+            script = script_from_transcript(darija_text)
+        else:
+            log.info("no human speech detected -> using native Moroccan comedic script")
+            used = set(state.get("used_scripts") or [])
+            avail = [i for i in range(len(MA_SCRIPTS)) if i not in used]
+            if not avail:
+                used.clear()
+                avail = list(range(len(MA_SCRIPTS)))
+            idx = random.choice(avail)
+            used.add(idx)
+            state["used_scripts"] = sorted(used)[-100:]
+            script = MA_SCRIPTS[idx]
+
         state["seen_clips"] = (list(state.get("seen_clips") or []) + [clip_id])[-200:]
 
-        log.info("generating voiceover (%d lines)...", len(script_lines))
-        voice_wav, subs_ass, total_dur = build_voiceover_and_subs(script_lines, workdir)
+        # 3) Build expressive voiceover + SFX + ASS
+        voice_wav, subs_ass, total_dur = build_voiceover_and_subs(script, workdir, scene_cuts)
 
-        log.info("rendering vertical motion video (%.1fs)...", total_dur)
+        # 4) Render vertical motion video
         out = render_vertical_video(clip_path, voice_wav, subs_ass, total_dur, workdir)
         out = shrink_if_needed(out, workdir)
 
         if out.stat().st_size > TG_MAX_UPLOAD:
             raise RuntimeError("حجم الفيديو النهائي يتجاوز 50MB.")
 
-        caption = "😂 فيديو كوميدي جديد | أرسل /new لآخر فيديو"
+        caption = "😂 كوميديا مغربية بالدارجة | أرسل /new لفيديو جديد"
         send_video(target_chat, out, caption)
         send_message(target_chat, "✅ تم إرسال الفيديو بنجاح!")
+
+        if is_auto:
+            state["last_auto_gen"] = int(time.time())
         save_state(state)
 
     except Exception as exc:
         log.exception("generation failed")
-        send_message(target_chat, f"❌ فشل توليد الفيديو:\n{exc}")
+        if not is_auto:
+            send_message(target_chat, f"❌ فشل توليد الفيديو:\n{exc}")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -681,7 +896,6 @@ def get_updates(offset: int):
 
 
 def handle_update(update: dict, state: dict) -> bool:
-    """Returns True if a /new or custom link generation was triggered."""
     msg = update.get("message") or update.get("edited_message")
     if not msg:
         return False
@@ -691,9 +905,9 @@ def handle_update(update: dict, state: dict) -> bool:
     chat_type = chat.get("type", "")
     text = (msg.get("text") or msg.get("caption") or "").strip()
 
-    log.info("incoming chat_id=%s type=%s configured=%s text=%s", chat_id, chat_type, CHAT_ID, text[:60])
+    log.info("incoming chat_id=%s type=%s configured=%s text=%s",
+             chat_id, chat_type, CHAT_ID, text[:60])
 
-    # السماح بالقناة/المجموعة المهيأة أو الدردشة الخاصة
     if chat_id != str(CHAT_ID) and chat_type != "private":
         log.info("ignoring unauthorised chat %s", chat_id)
         return False
@@ -723,7 +937,6 @@ def handle_update(update: dict, state: dict) -> bool:
 # --------------------------------------------------------------------------- #
 
 def main():
-    # إزالة أي webhook قديم حتى يعمل getUpdates
     try:
         tg("deleteWebhook")
         log.info("webhook cleared")
@@ -757,9 +970,10 @@ def main():
         state["processed"] = sorted(processed)[-200:]
         save_state(state)
 
-    # التوليد التلقائي المجدول إذا لم يتم التوليد عبر /new في نفس التشغيل
     if AUTO_GENERATE and not triggered_in_run:
-        generate_funny_video(state, CHAT_ID)
+        last = int(state.get("last_auto_gen") or 0)
+        if time.time() - last >= AUTO_INTERVAL_HOURS * 3600:
+            generate_funny_video(state, CHAT_ID, is_auto=True)
 
     log.info("run finished.")
 
