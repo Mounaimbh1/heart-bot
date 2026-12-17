@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Clean Original Audio + Arabic Synced Subtitles Bot (100% free, NO watermark).
+Clean Original Audio + Arabic Synced Subtitles Bot (100% free).
 
-- Keeps original audio; removes noise only (FFmpeg afftdn + EQ + compression + loudnorm).
-- Masks old on-screen subtitles with a clean dark bottom panel.
-- Transcribes original speech (faster-whisper with word timestamps),
-  translates to Arabic, and burns large clear Arabic captions synced with speech.
-- NO watermark, NO burned names, NO TTS.
-- Telegram: accepts /new, new/, جديد, and video URLs; immediate acknowledgment.
+- Keeps original audio; removes noise only (afftdn + EQ + compression + loudnorm).
+- NO black bars, NO watermark, NO on-screen names.
+- Filters Whisper hallucinations (music/animal clips).
+- Forces Arabic-only subtitles (never shows English).
+- Accepts multiple links via persistent queue in bot_state.json.
 """
 
 from __future__ import annotations
@@ -62,6 +61,7 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 AUTO_GENERATE = os.environ.get("AUTO_GENERATE", "1") == "1"
 AUTO_INTERVAL_HOURS = float(os.environ.get("AUTO_INTERVAL_HOURS", "6"))
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
+MAX_JOBS_PER_RUN = int(os.environ.get("MAX_JOBS_PER_RUN", "2"))
 
 MAX_DURATION = 90.0
 TG_MAX_UPLOAD = 50 * 1024 * 1024
@@ -77,6 +77,20 @@ HELP_TEXT = (
     "أو أرسل رابط فيديو (TikTok / YouTube / Reels) وسأضيف ترجمة عربية واضحة "
     "مع تنظيف الصوت وإزالة الضوضاء.\n"
     "أرسل /ping للتأكد من أن البوت يعمل."
+)
+
+HALLUCINATION_PHRASES = (
+    "was state property",
+    "thank you for watching",
+    "thanks for watching",
+    "please subscribe",
+    "like and subscribe",
+    "see you next time",
+    "subtitles by",
+    "transcription by",
+    "amara.org",
+    "subscribe to my channel",
+    "bye bye",
 )
 
 # --------------------------------------------------------------------------- #
@@ -125,10 +139,17 @@ def load_state() -> dict:
                 data.setdefault("processed", [])
                 data.setdefault("seen_clips", [])
                 data.setdefault("last_auto_gen", 0)
+                data.setdefault("queue", [])
                 return data
         except Exception as exc:
             log.warning("bad state file: %s", exc)
-    return {"offset": 0, "processed": [], "seen_clips": [], "last_auto_gen": 0}
+    return {
+        "offset": 0,
+        "processed": [],
+        "seen_clips": [],
+        "last_auto_gen": 0,
+        "queue": [],
+    }
 
 
 def save_state(state: dict):
@@ -164,6 +185,10 @@ def has_audio_stream(path: Path) -> bool:
         check=False,
     )
     return "audio" in out.lower()
+
+
+def has_arabic(text: str) -> bool:
+    return bool(re.search(r"[\u0600-\u06FF]", text or ""))
 
 
 def prepare_yt_cookies(workdir: Path) -> Path | None:
@@ -373,36 +398,89 @@ def download_custom_url(url: str, workdir: Path) -> Path:
 
 
 # --------------------------------------------------------------------------- #
-# Transcription + Translation + Subtitle chunks
+# Strict Arabic translation
 # --------------------------------------------------------------------------- #
 
-def translate_text_to_ar(text: str, src_lang: str) -> str:
+def translate_to_arabic_strict(text: str, src_lang: str) -> str:
     text = (text or "").strip()
     if not text:
         return ""
-    if src_lang == "ar":
+    if has_arabic(text):
         return text
+
+    src = (src_lang or "auto").lower()
+    if src in ("ar",):
+        return text if has_arabic(text) else ""
+
+    # 1) Direct Google Translate gtx endpoint (works from GitHub Actions usually)
     try:
-        from deep_translator import GoogleTranslator, MyMemoryTranslator
-        lang_map = {"zh": "zh-CN", "iw": "he", "jw": "jv"}
-        src = lang_map.get(src_lang, src_lang)
-        for _ in range(2):
-            try:
-                res = GoogleTranslator(source=src, target="ar").translate(text)
-                if res and res.strip():
-                    return res.strip()
-            except Exception as exc:
-                log.warning("Google translate failed: %s", exc)
-                time.sleep(1.2)
-        try:
-            res = MyMemoryTranslator(source=src, target="ar").translate(text)
-            if res:
-                return res.strip()
-        except Exception as exc:
-            log.warning("MyMemory failed: %s", exc)
+        r = requests.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": src, "tl": "ar", "dt": "t", "q": text},
+            headers={"User-Agent": BROWSER_UA},
+            timeout=15,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            translated = "".join(
+                part[0] for part in data[0] if part and isinstance(part[0], str)
+            ).strip()
+            if has_arabic(translated):
+                return translated
     except Exception as exc:
-        log.warning("translate module error: %s", exc)
-    return text
+        log.warning("gtx translate failed: %s", exc)
+
+    # 2) deep-translator Google
+    try:
+        from deep_translator import GoogleTranslator
+        lang_map = {"zh": "zh-CN", "iw": "he", "jw": "jv"}
+        src_code = lang_map.get(src, src)
+        res = GoogleTranslator(source=src_code, target="ar").translate(text)
+        if res and has_arabic(res):
+            return res.strip()
+    except Exception as exc:
+        log.warning("deep-translator Google failed: %s", exc)
+
+    # 3) MyMemory
+    try:
+        from deep_translator import MyMemoryTranslator
+        lang_map = {"zh": "zh-CN", "iw": "he", "jw": "jv"}
+        src_code = lang_map.get(src, src)
+        res = MyMemoryTranslator(source=src_code, target="ar").translate(text)
+        if res and has_arabic(res):
+            return res.strip()
+    except Exception as exc:
+        log.warning("MyMemory failed: %s", exc)
+
+    # Never return English/non-Arabic
+    return ""
+
+
+# --------------------------------------------------------------------------- #
+# Build Arabic walking subtitles (filter hallucinations)
+# --------------------------------------------------------------------------- #
+
+def is_hallucination(seg, text: str) -> bool:
+    try:
+        no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+        avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+    except Exception:
+        no_speech, avg_logprob = 0.0, 0.0
+
+    if no_speech > 0.6:
+        return True
+    if avg_logprob < -1.0:
+        return True
+
+    low = (text or "").strip().lower()
+    if not low:
+        return True
+    for phrase in HALLUCINATION_PHRASES:
+        if phrase in low:
+            return True
+    if re.fullmatch(r"[\.\,\-\!\?\s]+", low):
+        return True
+    return False
 
 
 def build_walking_subtitles(video: Path, workdir: Path, duration: float):
@@ -442,6 +520,9 @@ def build_walking_subtitles(video: Path, workdir: Path, duration: float):
             seg_text = (seg.text or "").strip()
             if not seg_text:
                 continue
+            if is_hallucination(seg, seg_text):
+                log.info("skip hallucination segment: %s", seg_text[:60])
+                continue
 
             s_start = max(0.0, float(seg.start))
             s_end = min(duration, float(seg.end))
@@ -455,8 +536,9 @@ def build_walking_subtitles(video: Path, workdir: Path, duration: float):
                     if wt:
                         words.append((wt, float(w.start), float(w.end)))
 
-            ar_text = translate_text_to_ar(seg_text, src_lang)
-            if not ar_text:
+            ar_text = translate_to_arabic_strict(seg_text, src_lang)
+            if not ar_text or not has_arabic(ar_text):
+                log.info("no arabic translation, skip: %s", seg_text[:60])
                 continue
 
             if words:
@@ -508,7 +590,7 @@ def build_walking_subtitles(video: Path, workdir: Path, duration: float):
 
 
 # --------------------------------------------------------------------------- #
-# ASS subtitles (NO watermark)
+# ASS subtitles: Arabic only, NO black bar, NO watermark
 # --------------------------------------------------------------------------- #
 
 def _fmt_ts(seconds: float) -> str:
@@ -533,7 +615,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Sub,Noto Sans Arabic,78,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,7,2,2,60,60,300,1
+Style: Sub,Noto Sans Arabic,78,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,2,60,60,300,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -550,22 +632,22 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 # --------------------------------------------------------------------------- #
-# Final render: denoise + mask old subtitles + burn Arabic subs (no watermark)
+# Final render: denoise + burn Arabic subs ONLY (NO drawbox, NO watermark)
 # --------------------------------------------------------------------------- #
 
 def render_final(input_video: Path, subs_ass: Path, duration: float, workdir: Path) -> Path:
     out = workdir / "output.mp4"
     has_audio = has_audio_stream(input_video)
 
+    # Vertical video + blurred moving background + moving foreground + ASS subtitles
+    # NO drawbox (no black bars), NO watermark
     video_fc = (
         "[0:v]split=2[bgsrc][fgsrc];"
         "[bgsrc]scale=1080:1920:force_original_aspect_ratio=increase,"
-        "crop=1080:1920,boxblur=20:5,eq=brightness=-0.20[bg];"
+        "crop=1080:1920,boxblur=20:5,eq=brightness=-0.18[bg];"
         "[fgsrc]scale=1020:-2:force_original_aspect_ratio=decrease[fg];"
-        "[bg][fg]overlay=(W-w)/2:(H-h)/2-50[v1];"
-        "[v1]drawbox=x=0:y=0:w=1080:h=120:color=black@0.25:t=fill,"
-        "drawbox=x=0:y=1400:w=1080:h=520:color=black@0.55:t=fill,"
-        "ass=subs.ass[vout]"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2-40[v1];"
+        "[v1]ass=subs.ass[vout]"
     )
 
     if has_audio:
@@ -696,7 +778,8 @@ def generate_video(state: dict, target_chat: str,
         log.info("subtitle chunks: %d (lang=%s)", len(entries), src_lang)
 
         if not entries:
-            entries = [(0.3, min(dur - 0.2, 3.5), "شاهد حتى النهاية 🔥")]
+            # Arabic-only fallback when clip has no speech or only hallucinations
+            entries = [(0.3, min(max(dur - 0.2, 1.5), 3.2), "شاهد حتى النهاية 🔥")]
 
         subs_ass = workdir / "subs.ass"
         write_ass(entries, subs_ass)
@@ -772,7 +855,7 @@ def handle_update(update: dict, state: dict):
 
 
 # --------------------------------------------------------------------------- #
-# Entrypoint
+# Entrypoint with persistent queue
 # --------------------------------------------------------------------------- #
 
 def main():
@@ -785,9 +868,10 @@ def main():
     state = load_state()
     offset = int(state.get("offset") or 0)
     processed = set(state.get("processed") or [])
-    log.info("state: offset=%s seen_clips=%d", offset, len(state.get("seen_clips") or []))
+    queue = list(state.get("queue") or [])
+    log.info("state: offset=%s queue=%d seen_clips=%d",
+             offset, len(queue), len(state.get("seen_clips") or []))
 
-    pending_jobs = []
     try:
         updates = get_updates(offset)
         log.info("getUpdates returned %d update(s)", len(updates))
@@ -802,13 +886,15 @@ def main():
             send_message(CHAT_ID, f"⚠️ خطأ في getUpdates: {exc}")
         updates = []
 
+    new_jobs = 0
     for upd in updates:
         uid = int(upd.get("update_id", 0))
         if uid not in processed:
             try:
                 job = handle_update(upd, state)
                 if job:
-                    pending_jobs.append(job)
+                    queue.append(job)
+                    new_jobs += 1
             except Exception:
                 log.exception("error handling update %s", uid)
             processed.add(uid)
@@ -816,18 +902,34 @@ def main():
         offset = max(offset, uid + 1)
         state["offset"] = offset
         state["processed"] = sorted(processed)[-200:]
+        state["queue"] = queue
         save_state(state)
 
-    if pending_jobs:
-        for job in pending_jobs[:2]:
+    if new_jobs:
+        log.info("added %d new job(s) to queue (total=%d)", new_jobs, len(queue))
+
+    if queue:
+        todo = min(len(queue), MAX_JOBS_PER_RUN)
+        send_message(CHAT_ID, f"📋 يوجد {len(queue)} طلب في الانتظار. جارٍ معالجة {todo} الآن...")
+
+        for _ in range(todo):
+            job = queue.pop(0)
+            state["queue"] = queue
+            save_state(state)
             generate_video(
                 state,
                 job["chat_id"],
                 custom_url=job.get("custom_url"),
                 is_auto=False,
             )
-        if len(pending_jobs) > 2:
-            send_message(CHAT_ID, "⚠️ وصلت عدة طلبات؛ أنجزت أول طلبين.")
+            state["queue"] = queue
+            save_state(state)
+
+        if queue:
+            send_message(
+                CHAT_ID,
+                f"⏳ بقي {len(queue)} طلب في الطابور، سيتم معالجتها في الدورة القادمة (~5 دقائق).",
+            )
         return
 
     if AUTO_GENERATE:
