@@ -42,8 +42,10 @@ jobs:
           AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
           AUTO_GENERATE: "1"
           AUTO_SLOTS: "09:00,18:00"
+          VIDEOS_PER_SLOT: "1"
           TIMEZONE: "Asia/Riyadh"
-          MAX_JOBS_PER_RUN: "2"
+          MAX_JOBS_PER_RUN: "1"
+          ALLOW_LOCAL_FALLBACK: "1"
         run: python bot.py
 
       - name: Commit state
