@@ -2,7 +2,7 @@ name: ai-comedy-video-bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -15,7 +15,7 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -35,17 +35,22 @@ jobs:
       - name: Install Python deps
         run: pip install --upgrade pip && pip install -r requirements.txt
 
+      - name: Cache assets (sprites, backgrounds, laughs)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/aibot
+          key: aibot-assets-${{ runner.os }}-v2
+          restore-keys: aibot-assets-${{ runner.os }}-
+
       - name: Run bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
           AUTO_GENERATE: "1"
           AUTO_SLOTS: "09:00,18:00"
           VIDEOS_PER_SLOT: "1"
           TIMEZONE: "Asia/Riyadh"
-          MAX_JOBS_PER_RUN: "1"
-          ALLOW_LOCAL_FALLBACK: "1"
+          MAX_JOBS_PER_RUN: "2"
         run: python bot.py
 
       - name: Commit state
