@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2D Cutout Cartoon Comedy Bot — 100% Free on GitHub Actions.
+2D Rigged Cartoon Comedy Bot v3 — Uses Character Sheets (Head + Body + 4 Mouths).
 
-- Extracts the two characters from ref_char1.jpg / ref_char2.jpg using GrabCut.
-- True 2D rigging animation synced to audio:
-    * Jaw/mouth drop Lip-Sync driven by audio RMS
-    * Head nod/tilt, body squash & stretch, laugh shaking, arm/step motion
-- 5 distinct camera shots over 25s with moving background + weather/SFX particles:
-    (rain, fire embers, snow, sun rays, neon bokeh, fountain sparks)
-- Saudi comedic dialogue with 2 distinct male Saudi/Gulf voices + separate laughs
-  + synth SFX + soft music.
-- Daily new theme (8 locations) while keeping the same two characters.
-- Sends 2 videos/day (09:00, 18:00 Riyadh) + instant /new (or new/ or جديد).
-- NO watermark, NO on-screen text, NO external video AI queue (never fails).
+- Extracts parts from sheet_char1 / sheet_char2 (PNG/JPG) automatically:
+    * Removes white background via border flood-fill (keeps internal whites).
+    * Slices HEAD, BODY, ARM+CUP, and 4 MOUTH states (closed/half/open/laugh).
+    * Ignores text labels & FULL REFERENCE.
+- Rigs head over body collar + composited mouth with soft oval feather (no seams).
+- True animation at 30fps:
+    * Lip-sync driven by audio RMS (closed/half/open/laugh)
+    * Head nod/tilt, body bounce/squash/tilt, laugh shake
+    * 5 camera shots over 25s (wide -> char1 -> char2 -> close laugh -> outro)
+    * Real moving backgrounds (Pollinations cached) + cinematic multi-layer fallback
+    * Weather particles (rain / snow / fire embers / sun dust / bokeh sparks)
+- Saudi comedic dialogue (ar-SA-HamedNeural + ar-KW-FahedNeural) + laughs + SFX + music.
+- 8 daily themes, 2 videos/day (09:00 & 18:00 Riyadh) + /new, queue, no watermark.
 """
 
 from __future__ import annotations
@@ -50,7 +52,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)-7s | %(message)s",
     stream=sys.stdout,
 )
-log = logging.getLogger("cartoon2d_bot")
+log = logging.getLogger("cartoon2d_v3")
 
 BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
 CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
@@ -64,12 +66,10 @@ API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 STATE_PATH = Path(os.environ.get("STATE_FILE", "bot_state.json"))
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "aibot"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
-SPRITE_DIR = CACHE_DIR / "sprites_v2"
+SPRITE_DIR = CACHE_DIR / "sprites_v3"
 SPRITE_DIR.mkdir(parents=True, exist_ok=True)
-BG_DIR = CACHE_DIR / "backgrounds_v2"
+BG_DIR = CACHE_DIR / "backgrounds_v3"
 BG_DIR.mkdir(parents=True, exist_ok=True)
-LAUGH_DIR = CACHE_DIR / "laughs_v2"
-LAUGH_DIR.mkdir(parents=True, exist_ok=True)
 
 AUTO_GENERATE = os.environ.get("AUTO_GENERATE", "1") == "1"
 AUTO_SLOTS = [s.strip() for s in (os.environ.get("AUTO_SLOTS") or "09:00,18:00").split(",") if s.strip()]
@@ -82,20 +82,20 @@ FPS = 30
 SR = 44100
 SHOT_COUNT = 5
 SHOT_SEC = 5.0
-TOTAL_DUR = SHOT_COUNT * SHOT_SEC  # 25.0s
+TOTAL_DUR = SHOT_COUNT * SHOT_SEC  # 25s
 
 TG_MAX_UPLOAD = 50 * 1024 * 1024
 
-# Voices: two distinct male Saudi/Gulf voices
+# Voices: two clearly distinct male Saudi/Gulf voices
 VOICE_MAP = {
-    "m1": ("ar-SA-HamedNeural", "+4%"),    # energetic Saudi male (left character)
-    "m2": ("ar-AE-HamdanNeural", "+5%"),   # distinct Gulf male (right character)
-    "m3": ("ar-KW-FahedNeural", "+3%"),    # fallback / laugh male
-    "f1": ("ar-SA-ZariyahNeural", "+4%"),  # fallback laugh
+    "m1": ("ar-SA-HamedNeural", "+4%"),    # Char 1 (beanie) - energetic Saudi
+    "m2": ("ar-KW-FahedNeural", "+5%"),    # Char 2 (cap) - distinct Gulf
+    "m3": ("ar-AE-HamdanNeural", "+4%"),   # fallback laugh
+    "f1": ("ar-SA-ZariyahNeural", "+5%"),  # fallback
 }
 
 # --------------------------------------------------------------------------- #
-# Daily Themes (8 unique locations + 5-shot prompts + Saudi dialogues)
+# Daily Themes
 # --------------------------------------------------------------------------- #
 
 THEMES = [
@@ -112,13 +112,13 @@ THEMES = [
             "wide cinematic Tokyo night boulevard, glowing signs, wet asphalt, 9:16",
         ],
         "dialogue": [
-            ("m1", "يا جماعة الخير شوفوا هالزحمة!", 0.25, False),
-            ("m2", "واااع! وش هالمكان كأنه فيلم!", 0.25, False),
+            ("m1", "يا جماعة الخير شوفوا هالزحمة!", 0.22, False),
+            ("m2", "واااع! وش هالمكان كأنه فيلم!", 0.22, False),
             ("m1", "هههههههههه", 0.15, True),
-            ("m2", "أقول وش رايك نطلب رامن؟", 0.25, False),
-            ("m1", "والله إنك جوعان من الصبح!", 0.25, False),
-            ("m2", "ههههههههه من جد!", 0.20, True),
-            ("m1", "تابعنا يا جماعة عشان يجيك كل جديد!", 0.25, False),
+            ("m2", "أقول وش رايك نطلب رامن؟", 0.22, False),
+            ("m1", "والله إنك جوعان من الصبح!", 0.22, False),
+            ("m2", "ههههههههه من جد!", 0.18, True),
+            ("m1", "تابعنا يا جماعة عشان يجيك كل جديد!", 0.22, False),
         ],
     },
     {
@@ -134,13 +134,13 @@ THEMES = [
             "wide Santorini sunset panorama with sea and islands, cinematic, 9:16",
         ],
         "dialogue": [
-            ("m2", "يا ساتر وش هالمنظر!", 0.25, False),
-            ("m1", "والله إنه رومانسي مرة!", 0.25, False),
+            ("m2", "يا ساتر وش هالمنظر!", 0.22, False),
+            ("m1", "والله إنه رومانسي مرة!", 0.22, False),
             ("m2", "هههههههههه", 0.15, True),
-            ("m1", "طيب وين الحرمة اللي بتتفرج معك؟", 0.25, False),
-            ("m2", "اسكت لا تفضحنا!", 0.25, False),
-            ("m1", "ههههههههه والله فلة!", 0.20, True),
-            ("m2", "شارك الفيديو وخل أصحابك يضحكون!", 0.25, False),
+            ("m1", "طيب وين الحرمة اللي بتتفرج معك؟", 0.22, False),
+            ("m2", "اسكت لا تفضحنا!", 0.22, False),
+            ("m1", "ههههههههه والله فلة!", 0.18, True),
+            ("m2", "شارك الفيديو وخل أصحابك يضحكون!", 0.22, False),
         ],
     },
     {
@@ -156,13 +156,13 @@ THEMES = [
             "wide starry night pine forest campsite, glowing campfire, 9:16",
         ],
         "dialogue": [
-            ("m1", "يا جماعة شوفوا هالنار!", 0.25, False),
-            ("m2", "والله إنها جلسة حلوة!", 0.25, False),
+            ("m1", "يا جماعة شوفوا هالنار!", 0.22, False),
+            ("m2", "والله إنها جلسة حلوة!", 0.22, False),
             ("m1", "هههههههههه", 0.15, True),
-            ("m2", "أقول من اللي بيشوي اللحم؟", 0.25, False),
-            ("m1", "أنت طبعاً مين غيره!", 0.25, False),
-            ("m2", "ههههههههه من جد!", 0.20, True),
-            ("m1", "لا تنسى اللايك والمتابعة يا جماعة!", 0.25, False),
+            ("m2", "أقول من اللي بيشوي اللحم؟", 0.22, False),
+            ("m1", "أنت طبعاً مين غيره!", 0.22, False),
+            ("m2", "ههههههههه من جد!", 0.18, True),
+            ("m1", "لا تنسى اللايك والمتابعة يا جماعة!", 0.22, False),
         ],
     },
     {
@@ -178,13 +178,13 @@ THEMES = [
             "wide sunny El Paso Texas avenue with desert mountains in background, 9:16",
         ],
         "dialogue": [
-            ("m2", "وش هذا الحر يا ساتر!", 0.25, False),
-            ("m1", "والله إننا في تكساس!", 0.25, False),
+            ("m2", "وش هذا الحر يا ساتر!", 0.22, False),
+            ("m1", "والله إننا في تكساس!", 0.22, False),
             ("m2", "هههههههههه", 0.15, True),
-            ("m1", "طيب وين التكاسي الحين؟", 0.25, False),
-            ("m2", "اسأل عن الفلافل أول!", 0.25, False),
-            ("m1", "ههههههههه والله فلة!", 0.20, True),
-            ("m2", "دير لايك وتابعنا عشان يجيك كل جديد!", 0.25, False),
+            ("m1", "طيب وين التكاسي الحين؟", 0.22, False),
+            ("m2", "اسأل عن الفلافل أول!", 0.22, False),
+            ("m1", "ههههههههه والله فلة!", 0.18, True),
+            ("m2", "دير لايك وتابعنا عشان يجيك كل جديد!", 0.22, False),
         ],
     },
     {
@@ -200,13 +200,13 @@ THEMES = [
             "wide Dubai night skyline with water fountains and lights, 9:16",
         ],
         "dialogue": [
-            ("m1", "يا جماعة شوفوا هالأبراج!", 0.25, False),
-            ("m2", "ما شاء الله وش هالفخامة!", 0.25, False),
+            ("m1", "يا جماعة شوفوا هالأبراج!", 0.22, False),
+            ("m2", "ما شاء الله وش هالفخامة!", 0.22, False),
             ("m1", "هههههههههه", 0.15, True),
-            ("m2", "أقول نشتري لنا سيارة فخمة؟", 0.25, False),
-            ("m1", "حلم حلو بس اصبر للراتب!", 0.25, False),
-            ("m2", "ههههههههه يا ساتر!", 0.20, True),
-            ("m1", "تابعنا يا جماعة الخير!", 0.25, False),
+            ("m2", "أقول نشتري لنا سيارة فخمة؟", 0.22, False),
+            ("m1", "حلم حلو بس اصبر للراتب!", 0.22, False),
+            ("m2", "ههههههههه يا ساتر!", 0.18, True),
+            ("m1", "تابعنا يا جماعة الخير!", 0.22, False),
         ],
     },
     {
@@ -222,13 +222,13 @@ THEMES = [
             "wide Paris twilight skyline with Eiffel Tower and rainy clouds, 9:16",
         ],
         "dialogue": [
-            ("m2", "شوف برج إيفل وش كبره!", 0.25, False),
-            ("m1", "والله إنه فلة تحت المطر!", 0.25, False),
+            ("m2", "شوف برج إيفل وش كبره!", 0.22, False),
+            ("m1", "والله إنه فلة تحت المطر!", 0.22, False),
             ("m2", "هههههههههه", 0.15, True),
-            ("m1", "أقول وين الشمس الحين؟", 0.25, False),
-            ("m2", "اسأل باريس مو أنا!", 0.25, False),
-            ("m1", "ههههههههه من جد!", 0.20, True),
-            ("m2", "شارك الفيديو مع أصحابك!", 0.25, False),
+            ("m1", "أقول وين الشمس الحين؟", 0.22, False),
+            ("m2", "اسأل باريس مو أنا!", 0.22, False),
+            ("m1", "ههههههههه من جد!", 0.18, True),
+            ("m2", "شارك الفيديو مع أصحابك!", 0.22, False),
         ],
     },
     {
@@ -244,13 +244,13 @@ THEMES = [
             "wide Swiss Alps winter panorama with snowy peaks, 9:16",
         ],
         "dialogue": [
-            ("m1", "يا ساتر وش هالبرد!", 0.25, False),
-            ("m2", "والله إننا تجمدنا من جد!", 0.25, False),
+            ("m1", "يا ساتر وش هالبرد!", 0.22, False),
+            ("m2", "والله إننا تجمدنا من جد!", 0.22, False),
             ("m1", "هههههههههه", 0.15, True),
-            ("m2", "أقول وين القهوة الحين؟", 0.25, False),
-            ("m1", "اصبر خلنا نلعب بالثلج!", 0.25, False),
-            ("m2", "ههههههههه لا يا شيخ!", 0.20, True),
-            ("m1", "لا تنسى اللايك والمتابعة!", 0.25, False),
+            ("m2", "أقول وين القهوة الحين؟", 0.22, False),
+            ("m1", "اصبر خلنا نلعب بالثلج!", 0.22, False),
+            ("m2", "ههههههههه لا يا شيخ!", 0.18, True),
+            ("m1", "لا تنسى اللايك والمتابعة!", 0.22, False),
         ],
     },
     {
@@ -266,30 +266,30 @@ THEMES = [
             "wide Riyadh night boulevard with fountains and warm festive lights, 9:16",
         ],
         "dialogue": [
-            ("m1", "يا جماعة شوفوا هالزينة!", 0.25, False),
-            ("m2", "والله إنه جو رهيب!", 0.25, False),
+            ("m1", "يا جماعة شوفوا هالزينة!", 0.22, False),
+            ("m2", "والله إنه جو رهيب!", 0.22, False),
             ("m1", "هههههههههه", 0.15, True),
-            ("m2", "أقول وش رايك نجرب المطاعم؟", 0.25, False),
-            ("m1", "أنا جاهز من الحين!", 0.25, False),
-            ("m2", "ههههههههه والله فلة!", 0.20, True),
-            ("m1", "تابعنا عشان يجيك كل جديد!", 0.25, False),
+            ("m2", "أقول وش رايك نجرب المطاعم؟", 0.22, False),
+            ("m1", "أنا جاهز من الحين!", 0.22, False),
+            ("m2", "ههههههههه والله فلة!", 0.18, True),
+            ("m1", "تابعنا عشان يجيك كل جديد!", 0.22, False),
         ],
     },
 ]
 
 HELP_TEXT = (
-    "🤖 بوت الكوميديا الكرتونية 2D المتحركة\n\n"
-    "• أرسل /new (أو new/ أو جديد) لتوليد فيديو كرتوني متحرك جديد فورًا.\n"
+    "🤖 بوت الكوميديا الكرتونية المتحركة 2D\n\n"
+    "• أرسل /new (أو new/ أو جديد) لتوليد فيديو متحرك جديد فورًا.\n"
     "• يتم إرسال فيديوهين تلقائيًا كل يوم (9 صباحًا و6 مساءً بتوقيت السعودية).\n"
-    "• كل يوم مكان وفكرة جديدة مع الحفاظ على الشخصيتين بنفس الشكل."
+    "• كل يوم مكان وفكرة جديدة مع نفس الشخصيتين."
 )
 
 # --------------------------------------------------------------------------- #
-# Basic helpers
+# Helpers
 # --------------------------------------------------------------------------- #
 
 def run(cmd, timeout=900, check=True, cwd=None):
-    log.info("$ %s", " ".join(map(str, cmd))[:450])
+    log.info("$ %s", " ".join(map(str, cmd))[:400])
     p = subprocess.run(
         [str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, timeout=timeout, cwd=str(cwd) if cwd else None,
@@ -358,105 +358,277 @@ def save_state(state):
 
 
 # --------------------------------------------------------------------------- #
-# Character cutout extraction (GrabCut) + Sprites
+# Sheet extraction (White-bg removal + Region/Component slicing)
 # --------------------------------------------------------------------------- #
 
-def grabcut_crop(bgr_img, rect_frac=(0.12, 0.06, 0.76, 0.90)):
-    h, w = bgr_img.shape[:2]
-    x0 = int(w * rect_frac[0])
-    y0 = int(h * rect_frac[1])
-    rw = int(w * rect_frac[2])
-    rh = int(h * rect_frac[3])
-    mask = np.zeros((h, w), np.uint8)
-    bgd = np.zeros((1, 65), np.float64)
-    fgd = np.zeros((1, 65), np.float64)
-    try:
-        cv2.grabCut(bgr_img, mask, (x0, y0, rw, rh), bgd, fgd, 5, cv2.GC_INIT_WITH_RECT)
-        fg = np.where((mask == 1) | (mask == 3), 255, 0).astype(np.uint8)
-    except Exception as e:
-        log.warning("grabCut failed: %s", e)
-        fg = np.zeros((h, w), np.uint8)
-        fg[y0:y0 + rh, x0:x0 + rw] = 255
+def find_sheet(which: int) -> Path:
+    cands = [
+        f"sheet_char{which}.png", f"sheet_char{which}.jpg", f"sheet_char{which}.jpeg", f"sheet_char{which}.webp",
+        f"ref_char{which}.png", f"ref_char{which}.jpg", f"ref_char{which}.jpeg",
+    ]
+    for c in cands:
+        if Path(c).exists():
+            return Path(c)
+    raise RuntimeError(f"Character sheet {which} not found (expected sheet_char{which}.png/jpg)")
 
-    # Clean mask
-    kernel = np.ones((7, 7), np.uint8)
-    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, kernel, iterations=2)
-    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, kernel, iterations=1)
-    fg = cv2.GaussianBlur(fg, (9, 9), 0)
 
-    # Fallback if grabCut returned tiny mask
-    if np.count_nonzero(fg > 128) < h * w * 0.08:
-        fg = np.zeros((h, w), np.uint8)
-        cv2.ellipse(fg, (w // 2, int(h * 0.55)), (int(w * 0.40), int(h * 0.42)), 0, 0, 360, 255, -1)
-        fg = cv2.GaussianBlur(fg, (15, 15), 0)
+def remove_white_bg(img_rgb: Image.Image) -> Image.Image:
+    """Flood-fill external white background to transparency; preserves internal whites."""
+    arr = np.array(img_rgb)
+    h, w, _ = arr.shape
+    white = (arr[:, :, 0] > 242) & (arr[:, :, 1] > 242) & (arr[:, :, 2] > 242)
+    mask = np.zeros((h + 2, w + 2), np.uint8)
+    # Flood fill from multiple border points
+    white_u8 = (white.astype(np.uint8) * 255)
+    for x in range(0, w, max(1, w // 12)):
+        for y in (0, h - 1):
+            if white_u8[y, x] == 255 and mask[y + 1, x + 1] == 0:
+                cv2.floodFill(white_u8.copy(), mask, (x, y), 128)
+    # Do proper single mask flood fill on a copy
+    flood_mask = np.zeros((h + 2, w + 2), np.uint8)
+    work = white_u8.copy()
+    border_pts = []
+    for x in range(0, w, max(1, w // 20)):
+        border_pts.append((x, 0))
+        border_pts.append((x, h - 1))
+    for y in range(0, h, max(1, h // 20)):
+        border_pts.append((0, y))
+        border_pts.append((w - 1, y))
+    for (x, y) in border_pts:
+        if work[y, x] == 255:
+            cv2.floodFill(work, flood_mask, (x, y), 128)
 
-    ys, xs = np.where(fg > 40)
-    if len(xs) < 20 or len(ys) < 20:
+    bg_white = (work == 128)
+    alpha = np.where(bg_white, 0, 255).astype(np.uint8)
+    # Slight erosion to cut white halo
+    kernel = np.ones((3, 3), np.uint8)
+    alpha = cv2.erode(alpha, kernel, iterations=1)
+    alpha = cv2.GaussianBlur(alpha, (3, 3), 0)
+    rgba = np.dstack([arr, alpha])
+    return Image.fromarray(rgba, "RGBA")
+
+
+def largest_component_crop(rgba_img: Image.Image, min_area_ratio=0.01) -> Image.Image | None:
+    arr = np.array(rgba_img)
+    alpha = arr[:, :, 3]
+    binmask = (alpha > 40).astype(np.uint8)
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(binmask, 8)
+    if num <= 1:
         return None
-    x1, x2 = max(0, xs.min() - 4), min(w, xs.max() + 4)
-    y1, y2 = max(0, ys.min() - 4), min(h, ys.max() + 4)
+    h, w = binmask.shape
+    min_area = h * w * min_area_ratio
+    best_idx = -1
+    best_area = 0
+    for i in range(1, num):
+        x, y, ww, hh, area = stats[i]
+        if area < min_area:
+            continue
+        # ignore tiny text lines (wide & very short)
+        if hh < h * 0.08 and ww > hh * 2.5:
+            continue
+        if area > best_area:
+            best_area = area
+            best_idx = i
+    if best_idx < 0:
+        return None
+    x, y, ww, hh, _ = stats[best_idx]
+    crop = arr[y:y + hh, x:x + ww].copy()
+    # Zero out any other components inside this crop
+    sub_labels = labels[y:y + hh, x:x + ww]
+    keep = (sub_labels == best_idx)
+    crop[:, :, 3] = np.where(keep, crop[:, :, 3], 0)
+    return Image.fromarray(crop, "RGBA")
 
-    rgba = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2BGRA)
-    rgba[:, :, 3] = fg
-    crop = rgba[y1:y2, x1:x2]
-    return Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGRA2RGBA), "RGBA")
+
+def extract_region(sheet_rgba: Image.Image, x0f, y0f, x1f, y1f) -> Image.Image | None:
+    w, h = sheet_rgba.size
+    box = (int(w * x0f), int(h * y0f), int(w * x1f), int(h * y1f))
+    sub = sheet_rgba.crop(box)
+    return largest_component_crop(sub)
 
 
-def build_character_sprites():
-    """Extract char1 (beanie) and char2 (Nike cap) once and cache as PNGs."""
-    s1 = SPRITE_DIR / "char1.png"
-    s2 = SPRITE_DIR / "char2.png"
-    if s1.exists() and s2.exists() and s1.stat().st_size > 3000 and s2.stat().st_size > 3000:
-        return Image.open(s1).convert("RGBA"), Image.open(s2).convert("RGBA")
+def extract_all_from_sheet(sheet_path: Path, char_id: int):
+    """Extract head, body, arm, and 4 mouths from a character sheet; cache to SPRITE_DIR."""
+    out_dir = SPRITE_DIR / f"char{char_id}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    done_flag = out_dir / "done.flag"
+    if done_flag.exists():
+        parts = {k: Image.open(out_dir / f"{k}.png").convert("RGBA")
+                 for k in ("head", "body", "arm", "mouth_closed", "mouth_half", "mouth_open", "mouth_laugh")}
+        return parts
 
-    # Allow user-uploaded transparent sprites to take priority
-    if Path("char1.png").exists() and Path("char2.png").exists():
-        c1 = Image.open("char1.png").convert("RGBA")
-        c2 = Image.open("char2.png").convert("RGBA")
-        c1.save(s1)
-        c2.save(s2)
-        return c1, c2
+    log.info("Extracting sprite parts from %s ...", sheet_path)
+    img = Image.open(sheet_path).convert("RGB")
+    rgba = remove_white_bg(img)
 
-    ref_path = None
-    for cand in ("ref_char1.jpg", "ref_char2.jpg"):
-        if Path(cand).exists():
-            ref_path = Path(cand)
-            break
-    if ref_path is None:
-        raise RuntimeError("ref_char1.jpg not found in repo root")
+    head = extract_region(rgba, 0.02, 0.04, 0.44, 0.37)
+    body = extract_region(rgba, 0.27, 0.31, 0.74, 0.99)
+    arm = extract_region(rgba, 0.69, 0.34, 0.99, 0.67)
 
-    img_bgr = cv2.imread(str(ref_path))
-    h, w = img_bgr.shape[:2]
+    # Mouth quadrants (right-top area): closed, half, open, laugh
+    mouth_closed = extract_region(rgba, 0.43, 0.08, 0.70, 0.19)
+    mouth_half = extract_region(rgba, 0.69, 0.08, 0.98, 0.19)
+    mouth_open = extract_region(rgba, 0.43, 0.18, 0.70, 0.30)
+    mouth_laugh = extract_region(rgba, 0.69, 0.18, 0.98, 0.30)
 
-    # Character 1: left half lower/mid region
-    left_crop = img_bgr[int(h * 0.30):int(h * 0.99), int(w * 0.04):int(w * 0.55)]
-    # Character 2: right half lower/mid region
-    right_crop = img_bgr[int(h * 0.30):int(h * 0.99), int(w * 0.45):int(w * 0.97)]
+    # Fallback if a quadrant missed due to label overlap: use full mouth region components
+    mouths = [mouth_closed, mouth_half, mouth_open, mouth_laugh]
+    if any(m is None for m in mouths):
+        sub = rgba.crop((int(rgba.width * 0.42), int(rgba.height * 0.08),
+                         rgba.width, int(rgba.height * 0.31)))
+        arr = np.array(sub)
+        binm = (arr[:, :, 3] > 40).astype(np.uint8)
+        num, labels, stats, centroids = cv2.connectedComponentsWithStats(binm, 8)
+        comps = []
+        for i in range(1, num):
+            x, y, ww, hh, area = stats[i]
+            if area < 800:
+                continue
+            if hh < 35:  # ignore text labels
+                continue
+            comps.append((centroids[i][1], centroids[i][0], i, stats[i]))
+        comps.sort(key=lambda t: (int(t[0] // (sub.height * 0.45)), t[1]))
+        if len(comps) >= 4:
+            mouths = []
+            for idx in range(4):
+                _, _, ci, (x, y, ww, hh, _) = comps[idx]
+                crop = arr[y:y + hh, x:x + ww].copy()
+                sub_l = labels[y:y + hh, x:x + ww]
+                crop[:, :, 3] = np.where(sub_l == ci, crop[:, :, 3], 0)
+                mouths.append(Image.fromarray(crop, "RGBA"))
 
-    c1 = grabcut_crop(left_crop, (0.08, 0.08, 0.84, 0.88))
-    c2 = grabcut_crop(right_crop, (0.08, 0.08, 0.84, 0.88))
+    mouth_closed, mouth_half, mouth_open, mouth_laugh = mouths
+    if head is None or body is None:
+        raise RuntimeError(f"Failed extracting head/body from {sheet_path}")
 
-    if c1 is None:
-        c1 = Image.fromarray(cv2.cvtColor(left_crop, cv2.COLOR_BGR2RGBA), "RGBA")
-    if c2 is None:
-        c2 = Image.fromarray(cv2.cvtColor(right_crop, cv2.COLOR_BGR2RGBA), "RGBA")
+    if arm is None:
+        arm = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+    for nm in ("mouth_closed", "mouth_half", "mouth_open", "mouth_laugh"):
+        if locals()[nm] is None:
+            raise RuntimeError(f"Failed extracting {nm} from {sheet_path}")
 
-    # Normalize height to 640px for crisp compositing
-    def norm(im):
-        ratio = 640.0 / max(1, im.height)
-        nw = max(120, int(im.width * ratio))
-        return im.resize((nw, 640), Image.LANCZOS)
-
-    c1 = norm(c1)
-    c2 = norm(c2)
-    c1.save(s1)
-    c2.save(s2)
-    log.info("sprites built: c1=%s c2=%s", c1.size, c2.size)
-    return c1, c2
+    parts = {
+        "head": head, "body": body, "arm": arm,
+        "mouth_closed": mouth_closed, "mouth_half": mouth_half,
+        "mouth_open": mouth_open, "mouth_laugh": mouth_laugh,
+    }
+    for k, im in parts.items():
+        im.save(out_dir / f"{k}.png")
+    done_flag.write_text("ok", encoding="utf-8")
+    log.info("char%d parts saved: head=%s body=%s", char_id, head.size, body.size)
+    return parts
 
 
 # --------------------------------------------------------------------------- #
-# Audio synthesis (Saudi dialogue + separate laughs + SFX + music)
+# Rig preparation (scale & feather mouths)
+# --------------------------------------------------------------------------- #
+
+def feather_oval_mask(size, radii_frac=(0.42, 0.44), blur=10):
+    w, h = size
+    mask = Image.new("L", (w, h), 0)
+    d = ImageDraw.Draw(mask)
+    rx, ry = int(w * radii_frac[0]), int(h * radii_frac[1])
+    cx, cy = w // 2, int(h * 0.46)
+    d.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=blur))
+    return mask
+
+
+def build_rig(parts, body_height=640):
+    body = parts["body"]
+    bw = max(120, int(body.width * (body_height / body.height)))
+    body_s = body.resize((bw, body_height), Image.LANCZOS)
+
+    # Head scaled relative to body shoulder width
+    head = parts["head"]
+    target_head_w = int(bw * 0.64)
+    hw = target_head_w
+    hh = max(80, int(head.height * (hw / head.width)))
+    head_s = head.resize((hw, hh), Image.LANCZOS)
+
+    # Mouth patches scaled relative to head
+    mouths = {}
+    for state in ("closed", "half", "open", "laugh"):
+        m = parts[f"mouth_{state}"]
+        mw = int(hw * 0.50)
+        mh = max(20, int(m.height * (mw / m.width)))
+        mr = m.resize((mw, mh), Image.LANCZOS)
+        mask = feather_oval_mask((mw, mh), radii_frac=(0.40, 0.42), blur=max(4, mw // 18))
+        mr.putalpha(Image.composite(mr.getchannel("A"), Image.new("L", (mw, mh), 0), mask))
+        mouths[state] = mr
+
+    return {
+        "body": body_s,
+        "head": head_s,
+        "mouths": mouths,
+        "body_w": bw,
+        "body_h": body_height,
+        "head_w": hw,
+        "head_h": hh,
+    }
+
+
+def compose_character_frame(rig, amp, laugh_amp, tilt_head, tilt_body, squash, bob):
+    """
+    Returns RGBA canvas of size (rig_w, rig_h) with body + head(with mouth) composited.
+    Anchor: feet at bottom center.
+    """
+    bw, bh = rig["body_w"], rig["body_h"]
+    hw, hh = rig["head_w"], rig["head_h"]
+
+    canvas_w = max(bw, hw) + 120
+    canvas_h = bh + hh + 140
+    canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+
+    # Body squash & stretch
+    body = rig["body"]
+    if abs(squash - 1.0) > 0.005:
+        nw = max(40, int(bw * (2.0 - squash) if squash > 1 else bw * (1.0 + (1.0 - squash) * 0.5)))
+        nh = max(40, int(bh * squash))
+        body = body.resize((nw, nh), Image.BILINEAR)
+    if abs(tilt_body) > 0.1:
+        body = body.rotate(tilt_body, resample=Image.BILINEAR, expand=True)
+
+    bcx = canvas_w // 2
+    bcy = canvas_h - int(body.height * 0.48) + int(bob)
+    canvas.alpha_composite(body, (bcx - body.width // 2, bcy - body.height // 2))
+
+    # Choose mouth state
+    if laugh_amp > 0.18:
+        m_state = "laugh"
+    elif amp < 0.10:
+        m_state = "closed"
+    elif amp < 0.38:
+        m_state = "half"
+    else:
+        m_state = "open"
+
+    head_img = rig["head"].copy()
+    mouth = rig["mouths"][m_state]
+    # Align mouth center on lower face (skin area)
+    mx = int(hw * 0.53 - mouth.width / 2)
+    my = int(hh * 0.72 - mouth.height / 2)
+    # Composite mouth onto head copy using its alpha
+    head_layer = Image.new("RGBA", head_img.size, (0, 0, 0, 0))
+    head_layer.alpha_composite(head_img)
+    head_layer.alpha_composite(mouth, (max(0, mx), max(0, my)))
+
+    # Rotate head around neck pivot
+    if abs(tilt_head) > 0.1:
+        rot = head_layer.rotate(tilt_head, resample=Image.BILINEAR, expand=True)
+    else:
+        rot = head_layer
+
+    # Neck position on body top center (collar opening)
+    neck_x = bcx + int(math.sin(math.radians(tilt_body)) * 18)
+    neck_y = bcy - int(body.height * 0.46)
+    canvas.alpha_composite(rot, (neck_x - rot.width // 2, neck_y - int(rot.height * 0.88)))
+
+    return canvas
+
+
+# --------------------------------------------------------------------------- #
+# Audio synthesis + Envelopes
 # --------------------------------------------------------------------------- #
 
 async def _edge_save(text, voice, out_mp3, rate):
@@ -546,23 +718,23 @@ def make_music(total_dur):
         tt = np.arange(seg) / SR
         env = np.exp(-tt * 7.0) * (1 - np.exp(-tt * 55))
         f0 = notes[k % len(notes)]
-        val = (np.sin(2 * np.pi * f0 * tt) + 0.28 * np.sin(4 * np.pi * f0 * tt)) * env * 0.07
+        val = (np.sin(2 * np.pi * f0 * tt) + 0.28 * np.sin(4 * np.pi * f0 * tt)) * env * 0.065
         buf[start:start + seg] += val
         if k % 2 == 0:
             kk = min(int(0.12 * SR), n - start)
             tk = np.arange(kk) / SR
             fk = 95 * np.exp(-tk * 12) + 42
             pk = 2 * np.pi * np.cumsum(fk) / SR
-            buf[start:start + kk] += (0.05 * np.exp(-tk * 22) * np.sin(pk)).astype(np.float32)
+            buf[start:start + kk] += (0.048 * np.exp(-tk * 22) * np.sin(pk)).astype(np.float32)
         k += 1
     return buf
 
 
 def sfx_boom():
-    t = np.arange(int(0.42 * SR)) / SR
+    t = np.arange(int(0.40 * SR)) / SR
     freq = 115 * np.exp(-t * 4.0) + 38
     phase = 2 * np.pi * np.cumsum(freq) / SR
-    return (0.65 * np.exp(-t * 6.0) * np.sin(phase)).astype(np.float32)
+    return (0.60 * np.exp(-t * 6.0) * np.sin(phase)).astype(np.float32)
 
 
 def place_into(master, start_idx, samples):
@@ -580,16 +752,10 @@ def normalize_peak(arr, peak=0.9):
     return np.clip(arr, -1.0, 1.0)
 
 
-def build_audio_and_timeline(dialogue, total_dur, workdir):
-    """
-    Build mixed audio and return:
-      - audio_wav path
-      - events: list of {start, end, speaker_idx (0 or 1), is_laugh, pcm}
-      - master_pcm (mixed)
-    """
+def build_audio_and_events(dialogue, total_dur, workdir):
     master = np.zeros(int(total_dur * SR), dtype=np.float32)
     events = []
-    cursor = int(0.25 * SR)
+    cursor = int(0.20 * SR)
     boom = sfx_boom()
 
     for i, (spk, text, pause, is_laugh) in enumerate(dialogue):
@@ -602,49 +768,39 @@ def build_audio_and_timeline(dialogue, total_dur, workdir):
         x = trim_silence(read_wav(wav))
         if len(x) < 250:
             continue
-
         remaining = len(master) - cursor
         if remaining < int(0.35 * SR):
             break
-        max_slot = min(remaining / SR, 3.6 if not is_laugh else 1.8)
+        max_slot = min(remaining / SR, 3.4 if not is_laugh else 1.6)
         x = fit_to_slot(x, max_slot)
 
         start_s = cursor / SR
         end_s = start_s + len(x) / SR
         spk_idx = 0 if spk == "m1" else 1
         events.append({
-            "start": start_s,
-            "end": end_s,
-            "speaker_idx": spk_idx,
-            "is_laugh": is_laugh,
+            "start": start_s, "end": end_s,
+            "speaker_idx": spk_idx, "is_laugh": is_laugh,
             "pcm": x.copy(),
         })
-
         place_into(master, cursor, x)
         if i == 0:
-            place_into(master, max(0, cursor - int(0.04 * SR)), boom * 0.25)
-
-        pause_frames = int((0.10 if is_laugh else pause) * SR)
+            place_into(master, max(0, cursor - int(0.04 * SR)), boom * 0.22)
+        pause_frames = int((0.08 if is_laugh else pause) * SR)
         cursor += len(x) + pause_frames
 
     music = make_music(total_dur)
-    place_into(master, 0, music[:len(master)] * 0.40)
+    place_into(master, 0, music[:len(master)] * 0.38)
     master = normalize_peak(master, 0.9)
-
     audio_wav = Path(workdir) / "dialogue_audio.wav"
     write_wav(master, audio_wav)
-    return audio_wav, events, master
+    return audio_wav, events
 
 
-# --------------------------------------------------------------------------- #
-# Per-frame animation envelopes (Lip-Sync & Laugh)
-# --------------------------------------------------------------------------- #
-
-def build_envelopes(events, master_pcm, total_dur):
+def build_envelopes(events, total_dur):
     n_frames = int(total_dur * FPS)
     env0 = np.zeros(n_frames, dtype=np.float32)
     env1 = np.zeros(n_frames, dtype=np.float32)
-    laugh_env = np.zeros(n_frames, dtype=np.float32)
+    laugh = np.zeros(n_frames, dtype=np.float32)
     spf = SR // FPS
 
     for ev in events:
@@ -658,225 +814,261 @@ def build_envelopes(events, master_pcm, total_dur):
             if s1 <= s0:
                 continue
             rms = float(np.sqrt(np.mean(pcm[s0:s1] ** 2)))
-            amp = min(1.0, rms * 7.5)
+            amp = min(1.0, rms * 8.5)
             if amp > 0.05:
                 if ev["is_laugh"]:
-                    laugh_env[fi] = max(laugh_env[fi], amp)
+                    laugh[fi] = max(laugh[fi], amp)
+                    if ev["speaker_idx"] == 0:
+                        env0[fi] = max(env0[fi], amp)
+                    else:
+                        env1[fi] = max(env1[fi], amp)
                 else:
                     if ev["speaker_idx"] == 0:
                         env0[fi] = max(env0[fi], amp)
                     else:
                         env1[fi] = max(env1[fi], amp)
 
-    # Smooth envelopes
     def smooth(a, k=3):
-        if len(a) < k:
-            return a
-        kernel = np.ones(k, dtype=np.float32) / k
-        return np.convolve(a, kernel, mode="same")
-    return smooth(env0), smooth(env1), smooth(laugh_env)
+        return np.convolve(a, np.ones(k, dtype=np.float32) / k, mode="same")
+    return smooth(env0), smooth(env1), smooth(laugh)
 
 
 # --------------------------------------------------------------------------- #
-# Background generation + procedural fallback
+# Backgrounds (Pollinations + Rich Cinematic Fallback)
 # --------------------------------------------------------------------------- #
 
-def fetch_theme_backgrounds(theme):
-    paths = []
-    for idx, prompt in enumerate(theme["bg_prompts"]):
-        out = BG_DIR / f"{theme['name']}_{idx}.jpg"
-        if out.exists() and out.stat().st_size > 15000:
-            paths.append(out)
-            continue
+def cover_crop_resize(img, w=W, h=H):
+    ratio = max(w / img.width, h / img.height)
+    nw, nh = int(img.width * ratio + 0.5), int(img.height * ratio + 0.5)
+    img = img.resize((nw, nh), Image.LANCZOS)
+    x0 = (nw - w) // 2
+    y0 = (nh - h) // 2
+    return img.crop((x0, y0, x0 + w, y0 + h))
+
+
+def fetch_pollinations_bg(theme, idx, prompt):
+    out = BG_DIR / f"{theme['name']}_{idx}.jpg"
+    if out.exists() and out.stat().st_size > 15000:
         try:
-            enc = urllib.parse.quote(prompt[:450])
-            seed = abs(hash(theme["name"] + str(idx))) % 99999
-            url = f"https://image.pollinations.ai/prompt/{enc}?width=720&height=1280&seed={seed}&nologo=true&model=flux"
-            r = requests.get(url, timeout=35, headers={"User-Agent": "Mozilla/5.0"})
-            if r.status_code == 200 and len(r.content) > 12000:
+            im = Image.open(out).convert("RGB")
+            return cover_crop_resize(im)
+        except Exception:
+            pass
+
+    enc = urllib.parse.quote(prompt[:420])
+    seed = (abs(hash(theme["name"])) + idx * 1337) % 99999
+    urls = [
+        f"https://image.pollinations.ai/prompt/{enc}?width=720&height=1280&seed={seed}&nologo=true&model=flux",
+        f"https://image.pollinations.ai/prompt/{enc}?width=720&height=1280&seed={seed}&nologo=true&model=turbo",
+    ]
+    for url in urls:
+        try:
+            r = requests.get(url, timeout=32, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200 and len(r.content) > 15000:
                 out.write_bytes(r.content)
-                im = Image.open(out).convert("RGB").resize((W, H), Image.LANCZOS)
-                im.save(out, quality=92)
-                paths.append(out)
-                continue
+                im = Image.open(out).convert("RGB")
+                return cover_crop_resize(im)
         except Exception as e:
-            log.warning("bg fetch failed %s[%d]: %s", theme["name"], idx, e)
-        paths.append(None)
-    return paths
+            log.warning("pollinations bg fail %s[%d]: %s", theme["name"], idx, e)
+    return None
 
 
-def procedural_bg(theme, idx=0):
+def draw_cinematic_fallback_bg(theme, idx):
+    """Rich layered illustrated scene (sky, glow, silhouettes, reflections, bokeh)."""
     c1, c2 = theme["palette"]
-    arr = np.zeros((H, W, 3), dtype=np.uint8)
+    name = theme["name"]
     t = np.linspace(0, 1, H)[:, None, None]
-    arr[:, :] = (np.array(c1) * (1 - t) + np.array(c2) * t).astype(np.uint8)
-    img = Image.fromarray(arr, "RGB")
-    d = ImageDraw.Draw(img, "RGBA")
-    rng = random.Random(hash(theme["name"]) + idx * 31)
+    sky = (np.array(c1) * (1 - t) + np.array(c2) * t)
+    # radial glow near horizon
+    horizon = int(H * 0.56)
+    yy, xx = np.mgrid[0:H, 0:W]
+    dist = np.sqrt((xx - W * 0.5) ** 2 + (yy - horizon) ** 2)
+    glow = np.clip(1.0 - dist / (H * 0.55), 0, 1) ** 2
+    sky = np.clip(sky + glow[:, :, None] * np.array([90, 70, 50]), 0, 255).astype(np.uint8)
+    img = Image.fromarray(sky, "RGB").convert("RGBA")
 
-    # Horizon / skyline / mountains / sea depending on theme
-    horizon = int(H * (0.52 + 0.06 * (idx % 3)))
-    d.rectangle((0, horizon, W, H), fill=(c2[0] // 2, c2[1] // 2, c2[2] // 2, 220))
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer, "RGBA")
+    rng = random.Random(abs(hash(name)) + idx * 97)
 
-    for i in range(14):
-        bx = int(i * (W / 12) + rng.randint(-15, 15))
-        bw = rng.randint(38, 78)
-        bh = rng.randint(110, 340)
-        d.rectangle((bx, horizon - bh, bx + bw, horizon), fill=(18, 22, 40, 240))
-        for wy in range(horizon - bh + 18, horizon - 16, 34):
-            if rng.random() > 0.35:
-                d.rectangle((bx + 12, wy, bx + 24, wy + 14), fill=(255, 214, 110, 210))
-                d.rectangle((bx + 40, wy, bx + 52, wy + 14), fill=(120, 225, 255, 180))
-
-    # Glowing lights
-    for _ in range(55):
+    # Stars / bokeh in sky
+    for _ in range(70):
         x = rng.randint(0, W)
-        y = rng.randint(0, horizon)
-        r = rng.randint(4, 20)
-        col = (rng.randint(160, 255), rng.randint(150, 255), rng.randint(110, 255), rng.randint(40, 130))
-        d.ellipse((x - r, y - r, x + r, y + r), fill=col)
-    return img.filter(ImageFilter.GaussianBlur(radius=1.2))
+        y = rng.randint(0, horizon - 40)
+        r = rng.randint(1, 4)
+        d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 250, 220, rng.randint(80, 220)))
+
+    # Distant hills / mountains
+    pts = [(0, H)]
+    for x in range(0, W + 40, 40):
+        h = int(horizon - 50 - 120 * abs(math.sin(x * 0.006 + idx + rng.random() * 0.2)))
+        pts.append((x, h))
+    pts.append((W, H))
+    d.polygon(pts, fill=(int(c1[0] * 0.7), int(c1[1] * 0.7), int(c2[2] * 0.6), 255))
+    far = layer.filter(ImageFilter.GaussianBlur(radius=2))
+
+    # Mid structures depending on theme
+    mid = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    md = ImageDraw.Draw(mid, "RGBA")
+
+    if name in ("tokyo_ramen", "dubai_night", "riyadh_blvd", "elpaso_street", "paris_rain"):
+        # City skyline with glowing windows
+        x = -20
+        while x < W:
+            bw = rng.randint(45, 95)
+            bh = rng.randint(150, 420)
+            if name == "dubai_night" and x > W * 0.42 and x < W * 0.62:
+                bh = 580
+            if name == "paris_rain" and x > W * 0.40 and x < W * 0.60:
+                # Eiffel tower silhouette
+                md.polygon([(x + bw * 0.5, horizon - 460), (x + bw * 0.2, horizon),
+                            (x + bw * 0.8, horizon)], fill=(18, 16, 30, 255))
+            else:
+                md.rectangle((x, horizon - bh, x + bw, horizon), fill=(16, 20, 34, 245))
+                for wy in range(horizon - bh + 16, horizon - 18, 30):
+                    for wx in range(x + 10, x + bw - 12, 22):
+                        if rng.random() > 0.35:
+                            col = (255, 210, 95, 200) if rng.random() > 0.3 else (110, 220, 255, 180)
+                            md.rectangle((wx, wy, wx + 10, wy + 14), fill=col)
+            x += bw + rng.randint(4, 16)
+        if name in ("tokyo_ramen", "paris_rain", "dubai_night", "riyadh_blvd"):
+            # Wet ground / water reflection
+            md.rectangle((0, horizon, W, H), fill=(int(c2[0] * 0.28), int(c2[1] * 0.28), int(c2[2] * 0.35), 255))
+            refl = mid.crop((0, horizon - 320, W, horizon)).transpose(Image.FLIP_TOP_BOTTOM)
+            refl = refl.filter(ImageFilter.GaussianBlur(radius=6))
+            mid.alpha_composite(refl, (0, horizon + 8))
+    elif name == "santorini_sunset":
+        # White cliff + blue domes
+        md.polygon([(0, horizon + 180), (W * 0.45, horizon - 20), (W, horizon + 140), (W, H), (0, H)],
+                   fill=(235, 228, 220, 255))
+        for dx, dy, r in ((W * 0.18, horizon - 60, 46), (W * 0.36, horizon - 10, 38)):
+            md.ellipse((dx - r, dy - r, dx + r, dy + r), fill=(35, 110, 205, 255))
+            md.rectangle((dx - r * 0.7, dy, dx + r * 0.7, dy + r * 0.6), fill=(245, 242, 238, 255))
+        # Sea + sun path
+        md.rectangle((0, horizon, W, H), fill=(38, 98, 155, 255))
+        for y in range(horizon, H, 14):
+            w_p = int(60 + (y - horizon) * 0.35)
+            md.ellipse((W * 0.5 - w_p, y, W * 0.5 + w_p, y + 8), fill=(255, 205, 120, 90))
+    elif name == "campfire_night":
+        # Pine trees
+        for i in range(14):
+            tx = int(i * W / 12 + rng.randint(-20, 20))
+            th = rng.randint(380, 680)
+            for lvl in range(6):
+                ww = 90 - lvl * 11
+                yy = horizon - th + lvl * (th // 7)
+                md.polygon([(tx, yy), (tx - ww, yy + 130), (tx + ww, yy + 130)], fill=(8, 22, 18, 255))
+        md.rectangle((0, horizon, W, H), fill=(18, 16, 12, 255))
+        # Fire glow
+        fy = int(H * 0.80)
+        for r, a in ((260, 35), (170, 70), (95, 130), (45, 220)):
+            md.ellipse((W * 0.5 - r, fy - r * 0.55, W * 0.5 + r, fy + r * 0.55),
+                       fill=(255, int(120 + r * 0.2), 25, a))
+    elif name == "alps_snow":
+        # Jagged snowy peaks
+        pts = [(0, H), (0, horizon)]
+        for x in range(0, W + 60, 60):
+            pts.append((x, horizon - rng.randint(80, 260)))
+        pts += [(W, H)]
+        md.polygon(pts, fill=(235, 242, 250, 255))
+        md.polygon([(W * 0.35, horizon - 290), (W * 0.62, horizon - 120), (W * 0.15, horizon - 60)],
+                   fill=(185, 205, 228, 255))
+        md.rectangle((0, horizon + 80, W, H), fill=(238, 244, 252, 255))
+
+    mid = mid.filter(ImageFilter.GaussianBlur(radius=1.5))
+
+    # Combine layers
+    img.alpha_composite(far)
+    img.alpha_composite(mid)
+
+    # Foreground bokeh lights
+    bokeh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(bokeh, "RGBA")
+    for _ in range(38):
+        x = rng.randint(0, W)
+        y = rng.randint(int(H * 0.25), int(H * 0.92))
+        r = rng.randint(10, 38)
+        col = (rng.randint(180, 255), rng.randint(150, 240), rng.randint(90, 220), rng.randint(25, 75))
+        bd.ellipse((x - r, y - r, x + r, y + r), fill=col)
+    bokeh = bokeh.filter(ImageFilter.GaussianBlur(radius=6))
+    img.alpha_composite(bokeh)
+    return img.convert("RGB")
+
+
+def get_theme_backgrounds(theme):
+    bgs = []
+    for i, prompt in enumerate(theme["bg_prompts"][:SHOT_COUNT]):
+        bg = fetch_pollinations_bg(theme, i, prompt)
+        if bg is None:
+            bg = draw_cinematic_fallback_bg(theme, i)
+        bgs.append(bg)
+    while len(bgs) < SHOT_COUNT:
+        bgs.append(bgs[-1])
+    return bgs
 
 
 # --------------------------------------------------------------------------- #
-# Rigging & Compositing helpers
+# Weather particles
 # --------------------------------------------------------------------------- #
 
-def warp_jaw(head_rgba, jaw_open):
-    """Stretch lower part of head smoothly downward to animate talking/laughing."""
-    if jaw_open <= 0.02:
-        return head_rgba
-    arr = np.array(head_rgba)
-    h, w, _ = arr.shape
-    extra = int(h * 0.20 * jaw_open)
-    if extra <= 0:
-        return head_rgba
-    out = np.zeros((h + extra, w, 4), dtype=np.uint8)
-    split = int(h * 0.56)
-    out[:split] = arr[:split]
-    lower_src = arr[split:]
-    lh = lower_src.shape[0]
-    if lh <= 1:
-        out[split:] = lower_src
-        return Image.fromarray(out, "RGBA")
-    lower_dst_h = lh + extra
-    # Vertical stretch of lower jaw
-    ys_src = np.linspace(0, lh - 1, lower_dst_h).astype(np.int32)
-    stretched = lower_src[ys_src]
-    out[split:split + lower_dst_h] = stretched
-    return Image.fromarray(out, "RGBA")
-
-
-def rotate_sprite(im, deg):
-    if abs(deg) < 0.05:
-        return im
-    return im.rotate(deg, resample=Image.BILINEAR, expand=True)
-
-
-def paste_sprite_onto(bg_np, sprite_rgba, cx, cy, scale=1.0, tilt=0.0):
-    """Fast numpy alpha paste of RGBA sprite centered at (cx, cy)."""
-    if abs(tilt) > 0.05:
-        sprite_rgba = sprite_rgba.rotate(tilt, resample=Image.BILINEAR, expand=True)
-    if abs(scale - 1.0) > 0.01:
-        nw = max(10, int(sprite_rgba.width * scale))
-        nh = max(10, int(sprite_rgba.height * scale))
-        sprite_rgba = sprite_rgba.resize((nw, nh), Image.BILINEAR)
-
-    arr = np.array(sprite_rgba)
-    sh, sw, _ = arr.shape
-    x0 = int(cx - sw / 2)
-    y0 = int(cy - sh / 2)
-    x1, y1 = x0 + sw, y0 + sh
-
-    # Clip to screen
-    sx0 = max(0, -x0)
-    sy0 = max(0, -y0)
-    dx0 = max(0, x0)
-    dy0 = max(0, y0)
-    dx1 = min(W, x1)
-    dy1 = min(H, y1)
-    if dx1 <= dx0 or dy1 <= dy0:
-        return
-
-    src = arr[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)].astype(np.float32)
-    alpha = (src[:, :, 3:4] / 255.0)
-    dst = bg_np[dy0:dy1, dx0:dx1].astype(np.float32)
-    bg_np[dy0:dy1, dx0:dx1] = (src[:, :, :3] * alpha + dst * (1.0 - alpha)).astype(np.uint8)
-
-
-# --------------------------------------------------------------------------- #
-# Weather / Atmosphere particle renderer
-# --------------------------------------------------------------------------- #
-
-class ParticleSystem:
+class Particles:
     def __init__(self, weather, seed=0):
         self.weather = weather
         rng = random.Random(seed)
         self.parts = []
-        count = 130 if weather in ("rain", "snow", "fire", "dust") else 75
-        for _ in range(count):
+        cnt = 140 if weather in ("rain", "snow", "fire") else 80
+        for _ in range(cnt):
             self.parts.append({
                 "x": rng.uniform(0, W),
                 "y": rng.uniform(0, H),
-                "vx": rng.uniform(-3.5, 3.5),
-                "vy": rng.uniform(6, 18) if weather in ("rain", "snow") else rng.uniform(-6, -1.5),
-                "r": rng.uniform(1.8, 5.5),
-                "a": rng.uniform(0.25, 0.8),
+                "vx": rng.uniform(-2.5, 2.5),
+                "vy": rng.uniform(6, 18) if weather in ("rain", "snow") else rng.uniform(-5, -1.2),
+                "r": rng.uniform(1.5, 5.2),
+                "a": rng.uniform(0.25, 0.85),
                 "ph": rng.uniform(0, 6.28),
             })
 
-    def draw(self, img_pil, t):
-        d = ImageDraw.Draw(img_pil, "RGBA")
+    def draw(self, img_rgba, t):
+        overlay = Image.new("RGBA", img_rgba.size, (0, 0, 0, 0))
+        d = ImageDraw.Draw(overlay, "RGBA")
         w = self.weather
         for p in self.parts:
             if w == "rain":
-                x = (p["x"] - t * 340 * 0.28) % W
-                y = (p["y"] + t * 680) % H
-                d.line((x, y, x - 8, y + 34), fill=(200, 230, 255, int(200 * p["a"])), width=2)
+                x = (p["x"] - t * 280) % W
+                y = (p["y"] + t * 760) % H
+                d.line((x, y, x - 7, y + 30), fill=(205, 232, 255, int(190 * p["a"])), width=2)
             elif w == "snow":
                 x = (p["x"] + math.sin(t * 2 + p["ph"]) * 40) % W
-                y = (p["y"] + t * 140) % H
-                r = p["r"] * 1.1
-                d.ellipse((x - r, y - r, x + r, y + r), fill=(245, 250, 255, int(230 * p["a"])))
+                y = (p["y"] + t * 130) % H
+                r = p["r"] * 1.15
+                d.ellipse((x - r, y - r, x + r, y + r), fill=(248, 252, 255, int(230 * p["a"])))
             elif w == "fire":
-                x = (p["x"] + math.sin(t * 4 + p["ph"]) * 35) % W
-                y = (H - 160 - ((t * 180 + p["y"]) % 900))
+                x = (p["x"] + math.sin(t * 4 + p["ph"]) * 32) % W
+                y = (H - 120 - ((t * 190 + p["y"]) % 850))
                 r = p["r"] * (1.0 + 0.3 * math.sin(t * 12 + p["ph"]))
-                col = (255, int(120 + 90 * p["a"]), 30, int(220 * p["a"]))
-                d.ellipse((x - r, y - r, x + r, y + r), fill=col)
+                d.ellipse((x - r, y - r, x + r, y + r), fill=(255, int(120 + 90 * p["a"]), 25, int(220 * p["a"])))
             elif w == "dust":
                 x = (p["x"] + t * 55) % W
-                y = (p["y"] + math.sin(t * 2 + p["ph"]) * 25) % H
+                y = (p["y"] + math.sin(t * 2 + p["ph"]) * 22) % H
                 r = p["r"]
-                d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 235, 190, int(120 * p["a"])))
-            else:  # sparks / bokeh
-                x = (p["x"] + math.sin(t * 1.8 + p["ph"]) * 45) % W
-                y = (p["y"] - t * 45 * (0.4 + p["a"])) % H
-                r = p["r"] * 1.4
-                col = (255, 225, 140, int(170 * (0.5 + 0.5 * math.sin(t * 4 + p["ph"]))))
-                d.ellipse((x - r, y - r, x + r, y + r), fill=col)
+                d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 236, 190, int(125 * p["a"])))
+            else:  # sparks / sun
+                x = (p["x"] + math.sin(t * 1.8 + p["ph"]) * 40) % W
+                y = (p["y"] - t * 42 * (0.4 + p["a"])) % H
+                r = p["r"] * 1.3
+                d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 228, 145, int(175 * (0.5 + 0.5 * math.sin(t * 4 + p["ph"])))))
+        img_rgba.alpha_composite(overlay)
 
 
 # --------------------------------------------------------------------------- #
-# Frame renderer (5 shots, camera movement, lip-sync, laugh shake)
+# Renderer
 # --------------------------------------------------------------------------- #
 
-def render_cartoon_video(theme, sprites, events, audio_wav, total_dur, workdir):
-    c1, c2 = sprites
+def render_video(theme, rig1, rig2, events, audio_wav, total_dur, workdir):
     n_frames = int(total_dur * FPS)
-    env0, env1, laugh_env = build_envelopes(events, None, total_dur)
-
-    bgs_raw = fetch_theme_backgrounds(theme)
-    bgs = []
-    for i, p in enumerate(bgs_raw):
-        if p is not None and p.exists():
-            bgs.append(Image.open(p).convert("RGB").resize((W, H), Image.LANCZOS))
-        else:
-            bgs.append(procedural_bg(theme, i))
-    while len(bgs) < SHOT_COUNT:
-        bgs.append(bgs[-1])
-
-    particles = ParticleSystem(theme.get("weather", "sparks"), seed=abs(hash(theme["name"])) % 9999)
+    env0, env1, laugh_env = build_envelopes(events, total_dur)
+    bgs = get_theme_backgrounds(theme)
+    parts = Particles(theme.get("weather", "sparks"), seed=abs(hash(theme["name"])) % 9999)
 
     out = Path(workdir) / "cartoon_output.mp4"
     cmd = [
@@ -891,101 +1083,97 @@ def render_cartoon_video(theme, sprites, events, audio_wav, total_dur, workdir):
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
     frames_per_shot = int(SHOT_SEC * FPS)
+    light = theme.get("lighting", "neon")
 
     try:
         for fi in range(n_frames):
             t = fi / FPS
             shot = min(SHOT_COUNT - 1, fi // frames_per_shot)
-            shot_local_t = (fi % frames_per_shot) / FPS  # 0..5s inside shot
+            st = (fi % frames_per_shot) / FPS
 
-            # Camera zoom & pan per shot
-            zoom = 1.08 + 0.04 * math.sin(shot_local_t * 0.9 + shot)
+            # Camera pan/zoom
+            zoom = 1.08 + 0.04 * math.sin(st * 0.9 + shot)
+            bg = bgs[shot]
             nw, nh = int(W * zoom), int(H * zoom)
-            bg = bgs[shot].resize((nw, nh), Image.BILINEAR)
-            ox = int((nw - W) * (0.5 + 0.14 * math.sin(shot_local_t * 0.7 + shot * 1.3)))
-            oy = int((nh - H) * (0.5 + 0.10 * math.cos(shot_local_t * 0.6 + shot)))
-            bg = bg.crop((ox, oy, ox + W, oy + H))
+            bg_rs = bg.resize((nw, nh), Image.BILINEAR)
+            ox = int((nw - W) * (0.5 + 0.12 * math.sin(st * 0.7 + shot * 1.2)))
+            oy = int((nh - H) * (0.5 + 0.09 * math.cos(st * 0.6 + shot)))
+            frame = bg_rs.crop((ox, oy, ox + W, oy + H)).convert("RGBA")
 
-            frame_np = np.array(bg, dtype=np.uint8)
-
-            # Character motion dynamics
+            # Envelopes
             a0 = float(env0[fi])
             a1 = float(env1[fi])
             la = float(laugh_env[fi])
 
-            # Shot framing:
-            # 0: wide both, 1: focus char1, 2: focus char2, 3: close-up both laughing, 4: wide outro
+            # Shot framing
             if shot == 0:
-                cx1, cy1, s1 = W * 0.30, H * 0.68, 0.92
-                cx2, cy2, s2 = W * 0.70, H * 0.68, 0.92
+                cx1, cy1, sc1 = W * 0.28, H * 0.60, 0.86
+                cx2, cy2, sc2 = W * 0.72, H * 0.60, 0.86
             elif shot == 1:
-                cx1, cy1, s1 = W * 0.42, H * 0.66, 1.18
-                cx2, cy2, s2 = W * 0.82, H * 0.72, 0.82
+                cx1, cy1, sc1 = W * 0.42, H * 0.58, 1.10
+                cx2, cy2, sc2 = W * 0.84, H * 0.64, 0.74
             elif shot == 2:
-                cx1, cy1, s1 = W * 0.18, H * 0.72, 0.82
-                cx2, cy2, s2 = W * 0.58, H * 0.66, 1.18
+                cx1, cy1, sc1 = W * 0.16, H * 0.64, 0.74
+                cx2, cy2, sc2 = W * 0.58, H * 0.58, 1.10
             elif shot == 3:
-                cx1, cy1, s1 = W * 0.32, H * 0.65, 1.22
-                cx2, cy2, s2 = W * 0.68, H * 0.65, 1.22
+                cx1, cy1, sc1 = W * 0.30, H * 0.58, 1.14
+                cx2, cy2, sc2 = W * 0.70, H * 0.58, 1.14
             else:
-                cx1, cy1, s1 = W * 0.33, H * 0.67, 0.96
-                cx2, cy2, s2 = W * 0.67, H * 0.67, 0.96
+                cx1, cy1, sc1 = W * 0.31, H * 0.60, 0.90
+                cx2, cy2, sc2 = W * 0.69, H * 0.60, 0.90
 
-            # Global shot cut punch-in
-            if shot_local_t < 0.18:
-                punch = 1.06 - 0.06 * (shot_local_t / 0.18)
-                s1 *= punch
-                s2 *= punch
+            # Cut punch-in
+            if st < 0.16:
+                punch = 1.05 - 0.05 * (st / 0.16)
+                sc1 *= punch
+                sc2 *= punch
 
-            # Bounce / laugh shake
-            common_bob = math.sin(t * 4.2) * 5.0
-            laugh_shake = math.sin(t * 28.0) * 7.0 * la
+            # Motion
+            bob_base = math.sin(t * 4.4) * 6.0
+            laugh_shake = math.sin(t * 30.0) * 8.0 * la
 
-            # Character 1
-            jaw1 = min(1.0, a0 * 1.15 + la * 0.35)
-            head1 = c1.crop((0, 0, c1.width, int(c1.height * 0.44)))
-            body1 = c1.crop((0, int(c1.height * 0.40), c1.width, c1.height))
-            head1_anim = warp_jaw(head1, jaw1)
-            tilt1 = math.sin(t * 3.4) * 3.2 + (math.sin(t * 20) * 2.5 * a0) + (math.sin(t * 26) * 4.0 * la)
-            by1 = cy1 + common_bob + laugh_shake * 0.8 - (a0 * 6.0)
-            # Paste body then head
-            body1_s = body1.resize((int(body1.width * s1), int(body1.height * s1)), Image.BILINEAR)
-            paste_sprite_onto(frame_np, body1_s, cx1, by1 + body1_s.height * 0.18, 1.0, math.sin(t * 2.5) * 1.5)
-            paste_sprite_onto(frame_np, head1_anim, cx1 + math.sin(t * 3.0) * 5, by1 - body1_s.height * 0.34, s1 * 1.03, tilt1)
+            # Char 1
+            amp_c1 = a0
+            tilt_h1 = math.sin(t * 3.6) * 3.5 + math.sin(t * 21) * 2.8 * a0 + math.sin(t * 28) * 4.5 * la
+            tilt_b1 = math.sin(t * 2.4) * 2.0 + math.sin(t * 26) * 3.0 * la
+            squash1 = 1.0 + 0.035 * math.sin(t * 5.0) + (0.06 * la)
+            c1_img = compose_character_frame(rig1, a0, la, tilt_h1, tilt_b1, squash1, bob_base + laugh_shake * 0.8 - a0 * 5)
+            if abs(sc1 - 1.0) > 0.01:
+                c1_img = c1_img.resize((max(10, int(c1_img.width * sc1)), max(10, int(c1_img.height * sc1))), Image.BILINEAR)
+            frame.alpha_composite(c1_img, (int(cx1 - c1_img.width / 2), int(cy1 - c1_img.height * 0.52)))
 
-            # Character 2
-            jaw2 = min(1.0, a1 * 1.15 + la * 0.35)
-            head2 = c2.crop((0, 0, c2.width, int(c2.height * 0.44)))
-            body2 = c2.crop((0, int(c2.height * 0.40), c2.width, c2.height))
-            head2_anim = warp_jaw(head2, jaw2)
-            tilt2 = -math.sin(t * 3.2 + 1.0) * 3.2 + (math.sin(t * 21 + 1) * 2.5 * a1) + (math.sin(t * 27 + 1) * 4.0 * la)
-            by2 = cy2 + common_bob + laugh_shake * 0.8 - (a1 * 6.0)
-            body2_s = body2.resize((int(body2.width * s2), int(body2.height * s2)), Image.BILINEAR)
-            paste_sprite_onto(frame_np, body2_s, cx2, by2 + body2_s.height * 0.18, 1.0, -math.sin(t * 2.5 + 0.7) * 1.5)
-            paste_sprite_onto(frame_np, head2_anim, cx2 + math.sin(t * 3.1 + 0.8) * 5, by2 - body2_s.height * 0.34, s2 * 1.03, tilt2)
+            # Char 2
+            tilt_h2 = -math.sin(t * 3.4 + 1.0) * 3.5 + math.sin(t * 22 + 1) * 2.8 * a1 + math.sin(t * 29 + 1) * 4.5 * la
+            tilt_b2 = -math.sin(t * 2.3 + 0.7) * 2.0 + math.sin(t * 27 + 1) * 3.0 * la
+            squash2 = 1.0 + 0.035 * math.sin(t * 5.2 + 1.2) + (0.06 * la)
+            c2_img = compose_character_frame(rig2, a1, la, tilt_h2, tilt_b2, squash2, bob_base * 0.9 + laugh_shake * 0.8 - a1 * 5)
+            if abs(sc2 - 1.0) > 0.01:
+                c2_img = c2_img.resize((max(10, int(c2_img.width * sc2)), max(10, int(c2_img.height * sc2))), Image.BILINEAR)
+            frame.alpha_composite(c2_img, (int(cx2 - c2_img.width / 2), int(cy2 - c2_img.height * 0.52)))
 
-            # Theme lighting tint (subtle)
-            light = theme.get("lighting", "neon")
+            # Lighting tint
+            arr = np.array(frame.convert("RGB"), dtype=np.float32)
             if light == "fire":
-                flicker = 0.07 * (0.5 + 0.5 * math.sin(t * 18.0))
-                frame_np = np.clip(frame_np.astype(np.float32) + np.array([55 * flicker, 25 * flicker, 0]), 0, 255).astype(np.uint8)
+                fl = 0.07 * (0.5 + 0.5 * math.sin(t * 18))
+                arr += np.array([60 * fl, 28 * fl, 0])
             elif light == "golden":
-                frame_np = np.clip(frame_np.astype(np.float32) + np.array([18, 10, -4]), 0, 255).astype(np.uint8)
+                arr += np.array([16, 9, -4])
             elif light == "neon":
-                frame_np = np.clip(frame_np.astype(np.float32) + np.array([4, 6, 18]), 0, 255).astype(np.uint8)
+                arr += np.array([3, 5, 16])
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+            frame = Image.fromarray(arr, "RGB").convert("RGBA")
 
-            frame_pil = Image.fromarray(frame_np, "RGB")
-            particles.draw(frame_pil, t)
+            parts.draw(frame, t)
 
-            # Subtle vignette for cinematic look
-            vignette = Image.new("L", (W, H), 0)
-            vd = ImageDraw.Draw(vignette)
-            vd.ellipse((-W * 0.25, -H * 0.15, W * 1.25, H * 1.15), fill=255)
-            vignette = vignette.filter(ImageFilter.GaussianBlur(radius=90))
-            black = Image.new("RGB", (W, H), (0, 0, 0))
-            frame_pil = Image.composite(frame_pil, black, vignette.point(lambda p: 190 + p // 4))
+            # Subtle vignette
+            vig = Image.new("L", (W, H), 0)
+            vd = ImageDraw.Draw(vig)
+            vd.ellipse((-W * 0.22, -H * 0.12, W * 1.22, H * 1.12), fill=255)
+            vig = vig.filter(ImageFilter.GaussianBlur(radius=85))
+            black = Image.new("RGBA", (W, H), (0, 0, 0, 255))
+            final_frame = Image.composite(frame, black, vig.point(lambda p: 205 + p // 5)).convert("RGB")
 
-            proc.stdin.write(frame_pil.tobytes())
+            proc.stdin.write(final_frame.tobytes())
     finally:
         try:
             proc.stdin.close()
@@ -994,24 +1182,29 @@ def render_cartoon_video(theme, sprites, events, audio_wav, total_dur, workdir):
         err = proc.stderr.read().decode(errors="ignore") if proc.stderr else ""
         rc = proc.wait(timeout=600)
         if rc != 0:
-            raise RuntimeError(f"ffmpeg render failed: {err[-1000:]}")
+            raise RuntimeError(f"ffmpeg failed: {err[-1000:]}")
 
     if not out.exists() or out.stat().st_size < 10_000:
-        raise RuntimeError("فشل إنتاج الفيديو النهائي")
+        raise RuntimeError("Failed producing final video")
     return out
 
 
 # --------------------------------------------------------------------------- #
-# Job runner
+# Main Job
 # --------------------------------------------------------------------------- #
 
 def generate_cartoon_video(state, target_chat, theme_idx=None, is_auto=False):
     workdir = Path(tempfile.mkdtemp(prefix="cartoon_", dir=str(CACHE_DIR)))
     try:
         if not is_auto:
-            send_message(target_chat, "🎬 جارٍ تجهيز الفيديو الكرتوني المتحرك (شخصيتان + صوت سعودي)...")
+            send_message(target_chat, "🎬 جارٍ تجهيز الفيديو الكرتوني المتحرك (Lip-Sync + خلفيات متحركة)...")
 
-        sprites = build_character_sprites()
+        sheet1 = find_sheet(1)
+        sheet2 = find_sheet(2)
+        parts1 = extract_all_from_sheet(sheet1, 1)
+        parts2 = extract_all_from_sheet(sheet2, 2)
+        rig1 = build_rig(parts1, body_height=640)
+        rig2 = build_rig(parts2, body_height=640)
 
         used = set(state.get("used_themes") or [])
         avail = [i for i in range(len(THEMES)) if i not in used]
@@ -1024,10 +1217,9 @@ def generate_cartoon_video(state, target_chat, theme_idx=None, is_auto=False):
         state["used_themes"] = sorted(used)[-100:]
         log.info("theme: %s", th["name"])
 
-        audio_wav, events, _ = build_audio_and_timeline(th["dialogue"], TOTAL_DUR, workdir)
-        out = render_cartoon_video(th, sprites, events, audio_wav, TOTAL_DUR, workdir)
+        audio_wav, events = build_audio_and_events(th["dialogue"], TOTAL_DUR, workdir)
+        out = render_video(th, rig1, rig2, events, audio_wav, TOTAL_DUR, workdir)
 
-        # Shrink if needed
         if out.stat().st_size > TG_MAX_UPLOAD:
             small = Path(workdir) / "small.mp4"
             run(["ffmpeg", "-y", "-i", str(out), "-vf", "scale=-2:960",
@@ -1052,7 +1244,7 @@ def generate_cartoon_video(state, target_chat, theme_idx=None, is_auto=False):
 
 
 # --------------------------------------------------------------------------- #
-# Telegram updates & queue
+# Telegram updates & Queue
 # --------------------------------------------------------------------------- #
 
 def get_updates(offset):
@@ -1099,7 +1291,6 @@ def main():
     offset = int(state.get("offset") or 0)
     processed = set(state.get("processed") or [])
     queue = list(state.get("queue") or [])
-    log.info("state: offset=%s queue=%d", offset, len(queue))
 
     try:
         updates = get_updates(offset)
@@ -1123,7 +1314,6 @@ def main():
         state["queue"] = queue
         save_state(state)
 
-    # 1) Process queue
     if queue:
         todo = min(len(queue), MAX_JOBS_PER_RUN)
         for _ in range(todo):
@@ -1137,7 +1327,6 @@ def main():
             send_message(CHAT_ID, f"⏳ بقي {len(queue)} طلب في الطابور، سيتم معالجتها في الدورة القادمة.")
         return
 
-    # 2) Daily schedule (2 videos/day: 09:00 and 18:00 Riyadh)
     if AUTO_GENERATE:
         now = datetime.now(ZoneInfo(TIMEZONE))
         last_slot = state.get("last_slot") or ""
