@@ -1,4 +1,4 @@
-name: telegram-dub-bot
+name: ai-comedy-video-bot
 
 on:
   schedule:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: telegram-dub-bot
+  group: ai-comedy-video-bot
   cancel-in-progress: false
 
 permissions:
@@ -27,33 +27,23 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - name: Install FFmpeg + Arabic fonts
+      - name: Install FFmpeg
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-noto-color-emoji
+          sudo apt-get install -y -qq ffmpeg
 
       - name: Install Python deps
         run: pip install --upgrade pip && pip install -r requirements.txt
-
-      - name: Cache Whisper models
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/dubbot
-            ~/.cache/huggingface
-          key: whisper-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
-          restore-keys: whisper-${{ runner.os }}-
 
       - name: Run bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          YT_COOKIE: ${{ secrets.YT_COOKIE }}
-          YT_COOKIES: ${{ secrets.YT_COOKIES }}
-          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+          AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
           AUTO_GENERATE: "1"
-          AUTO_INTERVAL_HOURS: "6"
-          WHISPER_MODEL: "small"
+          AUTO_SLOTS: "09:00,18:00"
+          TIMEZONE: "Asia/Riyadh"
+          MAX_JOBS_PER_RUN: "2"
         run: python bot.py
 
       - name: Commit state
